@@ -84,6 +84,7 @@ test("runSetup merges into a pre-existing user file without clobbering it (P1)",
     packageRoot: REPO,
     statePath,
     emitRunner: FAIL_RUNNER,
+    verifyMcp: false, // hermetic: the codex fallback emits mcp_servers; never spawn them in unit tests
   });
 
   const after = readFileSync(join(dest, "AGENTS.md"), "utf8");

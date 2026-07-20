@@ -7,11 +7,11 @@
 import { readFileSync } from "node:fs";
 import { runVerb, type SetupVerb, type SetupInput } from "./setup/orchestrate.ts";
 
-const VERBS = new Set(["install", "update", "uninstall", "resume", "rollback", "rules"]);
+const VERBS = new Set(["install", "update", "uninstall", "resume", "rollback", "rules", "doctor"]);
 
 function usage(): never {
   console.error(
-    "usage: conduct-platform <install|update|uninstall|resume|rollback|rules> --input <input.json>",
+    "usage: conduct-platform <install|update|uninstall|resume|rollback|rules|doctor> --input <input.json>",
   );
   process.exit(2);
 }
@@ -31,7 +31,7 @@ try {
   process.exit(2);
 }
 
-if (!input.committedAt) {
+if (!input.committedAt && verb !== "doctor") {
   console.error(
     "input.committedAt is required: the agent supplies the confirmed date; it is never invented here.",
   );

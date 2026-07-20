@@ -21,6 +21,8 @@ All notable changes to conduct-platform. The release helper (`scripts/release.mj
 - Fixed the serena MCP launch command to `uvx --from serena-agent` (the shipped `git+serena` is not a parseable requirement and could never start; found by the first user install).
 - Fixed the recall MCP wiring in the manifest and the canonical `mcp.json`: launch via the `recall-mcp` console script (shipped by recall 0.2.0 and newer). The bare `recall` command defaults to its `search` subcommand and never serves MCP.
 - Fixed the voice MCP wiring the same way: launch via the `voice-mcp` console script (shipped by voice 0.2.0 and newer); the bare `voice` command is the CLI and never serves MCP. Wiring handshake-verified on the home harness.
+- The verification gate now spawns each wired MCP server and requires a JSON-RPC initialize handshake (`mcp-servers-handshake`): a launch command that exits without answering fails the gate, while a tool not yet on PATH or an indeterminate timeout is an honest note. This is the check whose absence let three unrunnable launch commands ship. Opt out per run with `verifyMcp: false` (hermetic tests do).
+- New `doctor` verb: re-runs the gate, including the handshakes, against an existing install's recorded artifacts without changing anything, so dead wiring shows up in one command.
 - CLI doc corrected: `scope` is recorded but does not change emitted paths; project scope is the supported path, and a harness-config-dir root emits a layout Claude Code does not read.
 
 ## 0.0.0

@@ -8,6 +8,7 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, dirname } from "node:path";
 import { TOKEN_NAMES } from "../emit/substitute.ts";
+import { mcpHandshake, wiredServersIn } from "./handshake.ts";
 
 export interface Check {
   name: string;
@@ -71,7 +72,7 @@ function existsFile(p: string): boolean {
 
 export function verifyInstall(
   root: string,
-  opts: { seededTokens?: string[]; files?: string[] } = {},
+  opts: { seededTokens?: string[]; files?: string[]; mcpHandshake?: boolean } = {},
 ): VerifyResult {
   // With an explicit file list (the install record's artifacts) scan ONLY those,
   // so the gate never reads or false-fails on the user's unrelated files. Without
@@ -142,6 +143,29 @@ export function verifyInstall(
     pass: secretHits.length === 0,
     detail: [...new Set(secretHits)].slice(0, 5).join("; ") || "no secret-shaped values",
   });
+
+  // 5. (opt-in) Wired MCP servers actually handshake. This is the check the first
+  // release lacked: an unrunnable launch command shipped clean because nothing
+  // ever spawned it. Only a definitive non-handshake (the process exits without
+  // an initialize response) fails: a tool not yet on PATH and an indeterminate
+  // timeout are honest notes, never a rollback.
+  if (opts.mcpHandshake) {
+    const wired = wiredServersIn(
+      files.filter((f) => f.toLowerCase().endsWith(".json") || f.toLowerCase().endsWith(".toml")),
+    );
+    const failures: string[] = [];
+    const details: string[] = [];
+    for (const s of wired) {
+      const h = mcpHandshake(s.command, s.args);
+      details.push(`${s.name}: ${h.status} (${h.detail})`);
+      if (h.status === "no-handshake") failures.push(s.name);
+    }
+    checks.push({
+      name: "mcp-servers-handshake",
+      pass: failures.length === 0,
+      detail: wired.length ? details.slice(0, 5).join("; ") : "no wired MCP servers to handshake",
+    });
+  }
 
   return { checks, allPass: checks.every((c) => c.pass) };
 }

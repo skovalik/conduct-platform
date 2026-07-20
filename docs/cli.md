@@ -20,7 +20,9 @@ directly: `node --experimental-strip-types src/cli-impl.ts <verb> --input <f>`.
 
 Verbs: `install` (default), `update` (re-applies; replaces our recorded regions
 in place), `uninstall` (removes only our content), `resume` (completes a crashed
-install), `rollback` (removes a partial), `rules` (re-asserts, no file changes).
+install), `rollback` (removes a partial), `rules` (re-asserts, no file changes),
+`doctor` (re-runs the verification gate, including MCP server handshakes, against
+an existing install; changes nothing; `committedAt` not required).
 
 Exit code: `0` on success, `1` if the verification gate failed (and the install
 was rolled back), `2` on a usage or input error.
@@ -40,6 +42,7 @@ was rolled back), `2` on a usage or input error.
 | `packageRoot` | string | no | Where `.rulesync/`, `payload/`, and `scaffold/` live. Defaults to the current working directory. |
 | `statePath` | string | no | Override the install-state path (default `~/.conduct-platform/install-state.json`). |
 | `emitRunner` | string | no | Test seam only: a runner name that fails forces the owned fallback. Leave unset in real installs. |
+| `verifyMcp` | boolean | no | Default `true`: the gate spawns each wired MCP server and requires a JSON-RPC initialize handshake (a tool not yet installed, or a timeout, is an honest note, not a failure). Set `false` only for hermetic test runs. |
 
 ### Token names
 

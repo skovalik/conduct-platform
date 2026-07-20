@@ -46,6 +46,7 @@ import {
   type PayloadArtifact,
   type OpResult,
 } from "../lifecycle/lifecycle.ts";
+import { readState, findInstall } from "../lifecycle/install-state.ts";
 import { verifyInstall, type VerifyResult } from "../verify/gate.ts";
 import { discoverabilitySheet } from "../onboarding/discoverability.ts";
 import { renderGuidedRun } from "../onboarding/guided-run.ts";
@@ -53,7 +54,7 @@ import { renderOffer } from "../onboarding/rule-split.ts";
 import { MANIFEST, type DepTier } from "../manifest/manifest.ts";
 import type { Scope } from "../lifecycle/types.ts";
 
-export type SetupVerb = "install" | "update" | "uninstall" | "resume" | "rollback" | "rules";
+export type SetupVerb = "install" | "update" | "uninstall" | "resume" | "rollback" | "rules" | "doctor";
 
 export interface SetupInput {
   root: string; // destination (project root or harness config dir)
@@ -67,6 +68,7 @@ export interface SetupInput {
   packageRoot?: string; // where .rulesync/payload/scaffold live; default cwd
   statePath?: string; // override the install-state path (tests isolate it)
   emitRunner?: string; // test seam: a failing runner forces the owned fallback
+  verifyMcp?: boolean; // gate handshakes the wired MCP servers (default true); tests pass false to stay hermetic
 }
 
 export interface Onboarding {
@@ -237,7 +239,7 @@ export function runSetup(input: SetupInput): SetupReport {
     // The lifecycle commits as its last write, so we gate after and roll back on
     // failure: a failed gate never leaves a verified-looking install behind.
     const installedPaths = op.record?.artifacts.map((a) => a.path) ?? [];
-    const verify = verifyInstall(dest, { files: installedPaths });
+    const verify = verifyInstall(dest, { files: installedPaths, mcpHandshake: input.verifyMcp !== false });
     if (!verify.allPass) {
       const rb = lifecycleUninstall(dest, input.harness, {}, input.statePath);
       notes.push("verification gate failed; rolled back the install (nothing verified left behind).");
@@ -258,14 +260,37 @@ export function runSetup(input: SetupInput): SetupReport {
   }
 }
 
+// doctor: re-run the verification gate (including MCP handshakes) against an
+// existing install's recorded artifacts, any time, changing nothing. This is the
+// post-install repair loop the first user lacked: dead wiring shows up in one
+// command instead of a by-hand JSON-RPC session.
+export function runDoctor(input: SetupInput): SetupReport {
+  const { state } = readState(input.statePath);
+  const rec = findInstall(state, input.root, input.harness);
+  const notes: string[] = [];
+  if (!rec) {
+    notes.push("doctor: no install record for this root and harness; nothing to check");
+    return { verb: "doctor", offers: [], usedFallback: false, onboarding: onboarding(), notes };
+  }
+  const files = rec.artifacts.map((a) => a.path);
+  const verify = verifyInstall(input.root, { files, mcpHandshake: true });
+  notes.push(
+    `doctor: ${verify.allPass ? "all checks pass" : "issues found"} across ${files.length} recorded artifact(s); nothing was changed`,
+  );
+  return { verb: "doctor", verify, offers: [], usedFallback: false, onboarding: onboarding(), notes };
+}
+
 // Verb dispatch. install/update/resume run the (idempotent) install; uninstall and
-// rollback remove only our recorded content; rules re-asserts without file changes.
+// rollback remove only our recorded content; rules re-asserts without file changes;
+// doctor re-checks an existing install without touching it.
 export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
   switch (verb) {
     case "install":
     case "update":
     case "resume":
       return { ...runSetup(input), verb };
+    case "doctor":
+      return runDoctor(input);
     case "uninstall":
     case "rollback": {
       const op = lifecycleUninstall(input.root, input.harness, {}, input.statePath);
