@@ -31,7 +31,27 @@ test("payloadFromEmitted maps markdown to a region and json to owned key paths",
   assert.equal(mdArt.format, "markdown");
   assert.equal(mdArt.markdownRegion, "# rules");
   assert.equal(jsArt.format, "json");
-  assert.ok(jsArt.jsonKeyPaths!.includes("mcpServers.recall.command"));
+  assert.deepEqual(jsArt.jsonKeyPaths, ["mcpServers.recall"], "server entries owned as subtrees");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("payloadFromEmitted owns server subtrees, leaf-owns the rest, and treats empty objects as leaves", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cp-emit3-"));
+  const js = join(dir, "settings.json");
+  writeFileSync(
+    js,
+    JSON.stringify({
+      mcpServers: { recall: { command: "recall-mcp", args: [], env: {} } },
+      hooks: { SessionStart: "run", empty: {} },
+    }),
+    "utf8",
+  );
+  const arts = payloadFromEmitted([js]);
+  const paths = arts[0]!.jsonKeyPaths!;
+  assert.ok(paths.includes("mcpServers.recall"), "server subtree owned");
+  assert.ok(!paths.some((p) => p.startsWith("mcpServers.recall.")), "no leaf paths under a server");
+  assert.ok(paths.includes("hooks.SessionStart"), "non-server keys stay leaf-owned");
+  assert.ok(paths.includes("hooks.empty"), "an empty object is itself a leaf");
   rmSync(dir, { recursive: true, force: true });
 });
 

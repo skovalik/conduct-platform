@@ -29,6 +29,10 @@ export interface Artifact {
   sha256: string; // hash of the full file content as we last wrote it (canonical)
   region: OwnedRegion;
   writtenAndVerified: boolean;
+  // True if the file did not exist before our first install wrote it. Uninstall
+  // may then delete the file once removing our content leaves it empty, instead
+  // of leaving a husk. Absent on records from older installs: never delete.
+  created?: boolean;
 }
 
 export interface InstallRecord {

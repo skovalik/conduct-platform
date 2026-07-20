@@ -23,6 +23,8 @@ All notable changes to conduct-platform. The release helper (`scripts/release.mj
 - Fixed the voice MCP wiring the same way: launch via the `voice-mcp` console script (shipped by voice 0.2.0 and newer); the bare `voice` command is the CLI and never serves MCP. Wiring handshake-verified on the home harness.
 - The verification gate now spawns each wired MCP server and requires a JSON-RPC initialize handshake (`mcp-servers-handshake`): a launch command that exits without answering fails the gate, while a tool not yet on PATH or an indeterminate timeout is an honest note. This is the check whose absence let three unrunnable launch commands ship. Opt out per run with `verifyMcp: false` (hermetic tests do).
 - New `doctor` verb: re-runs the gate, including the handshakes, against an existing install's recorded artifacts without changing anything, so dead wiring shows up in one command.
+- Uninstall now deletes a file the install created once removing our content leaves it empty, and folds up the directories that emptied with it, instead of leaving 2-byte husks; merged-into user files are still only edited, and the preserve backstop is unchanged.
+- MCP server entries are owned as whole subtrees (`mcpServers.<name>`; `mcp_servers` in TOML) and an empty object now counts as an owned leaf key, so an `env: {}` we wrote can no longer survive uninstall as an orphaned stub.
 - CLI doc corrected: `scope` is recorded but does not change emitted paths; project scope is the supported path, and a harness-config-dir root emits a layout Claude Code does not read.
 
 ## 0.0.0

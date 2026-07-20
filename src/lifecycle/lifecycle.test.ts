@@ -152,3 +152,50 @@ test("uninstall honors an explicit preserve-list", () => {
   assert.ok(mcp.mcpServers.recall, "preserved file left untouched");
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("uninstall deletes files the install created and prunes emptied directories", () => {
+  const { dir, statePath } = tmp();
+  const agent = join(dir, ".claude", "agents", "helper.md");
+  const p: Payload = {
+    ...payload(dir),
+    artifacts: [
+      ...payload(dir).artifacts,
+      { path: agent, format: "markdown", markdownRegion: "# helper" },
+    ],
+  };
+  install(p, DATE, statePath);
+  uninstall(dir, "claude", {}, statePath);
+  assert.ok(!existsSync(join(dir, "CLAUDE.md")), "created markdown file deleted, no husk");
+  assert.ok(!existsSync(join(dir, ".mcp.json")), "created json file deleted, no husk");
+  assert.ok(!existsSync(agent), "created nested file deleted");
+  assert.ok(!existsSync(join(dir, ".claude")), "emptied directories pruned");
+  assert.ok(existsSync(dir), "the install root itself is never removed");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("uninstall keeps a merged-into user file and leaves no owned husk inside it", () => {
+  const { dir, statePath } = tmp();
+  writeFileSync(
+    join(dir, ".mcp.json"),
+    JSON.stringify({ mcpServers: { mine: { command: "x" } } }),
+    "utf8",
+  );
+  const p = payload(dir);
+  // Give our server an empty env, the exact husk shape the first user reported.
+  p.artifacts[1]!.json = { mcpServers: { recall: { command: "recall", args: [], env: {} } } };
+  install(p, DATE, statePath);
+  uninstall(dir, "claude", {}, statePath);
+  const mcp = JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8"));
+  assert.ok(mcp.mcpServers.mine, "user server kept");
+  assert.equal(mcp.mcpServers.recall, undefined, "our entry fully gone, env husk included");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("created-file deletion survives an update in between (created carries forward)", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  install(payload(dir, "## Operating Rules\n\nUpdated."), DATE, statePath);
+  uninstall(dir, "claude", {}, statePath);
+  assert.ok(!existsSync(join(dir, "CLAUDE.md")), "still deleted after an update");
+  rmSync(dir, { recursive: true, force: true });
+});

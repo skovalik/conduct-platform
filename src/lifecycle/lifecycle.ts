@@ -12,8 +12,11 @@ import {
   mkdirSync,
   renameSync,
   copyFileSync,
+  readdirSync,
+  rmSync,
+  rmdirSync,
 } from "node:fs";
-import { dirname, join, basename } from "node:path";
+import { dirname, join, basename, relative, isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Scope, ArtifactFormat, Artifact, InstallRecord } from "./types.ts";
 import { hashCanonical } from "./hash.ts";
@@ -105,6 +108,7 @@ export function install(
   writeState(state, statePath); // open the ledger (commitPoint still false)
 
   for (const pa of payload.artifacts) {
+    const existedBefore = existsSync(pa.path);
     const existing = readFileOr(pa.path, "");
     const cs = collisionState(pa.path, prior);
     let merged: string;
@@ -159,6 +163,9 @@ export function install(
       sha256: hashCanonical(verify),
       region,
       writtenAndVerified,
+      // created carries forward across updates: what matters is whether the FIRST
+      // install found a file here, not whether this re-install did.
+      created: prior?.artifacts.find((x) => x.path === pa.path)?.created ?? !existedBefore,
     });
     upsertInstall(state, rec);
     writeState(state, statePath); // ledger after each artifact (crash-safe)
@@ -176,6 +183,38 @@ export interface UninstallOptions {
   // user data is preserved by construction; this is a defensive backstop.
   preserve?: string[];
   backupDir?: string;
+}
+
+// Is the post-removal content an empty husk? Whitespace-only always is; a JSON
+// file whose object has no keys left ("{}") counts too.
+function contentEmpty(format: ArtifactFormat, s: string): boolean {
+  if (s.trim() === "") return true;
+  if (format === "json") {
+    try {
+      const o: unknown = JSON.parse(s);
+      return !!o && typeof o === "object" && !Array.isArray(o) && Object.keys(o).length === 0;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+// After deleting a created file, fold up any directories that emptied with it,
+// stopping at (and never removing) the install root.
+function pruneEmptyDirs(start: string, stopRoot: string): void {
+  let dir = start;
+  for (;;) {
+    const rel = relative(stopRoot, dir);
+    if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return;
+    try {
+      if (readdirSync(dir).length > 0) return;
+      rmdirSync(dir);
+    } catch {
+      return;
+    }
+    dir = dirname(dir);
+  }
 }
 
 export function uninstall(
@@ -213,6 +252,19 @@ export function uninstall(
         // best-effort backup
       }
     }
+    // Removal leaves either the user's remaining content, or (for a file our
+    // install created) an empty husk. Husks are deleted, not written back, and
+    // the directories they emptied are folded up to the root.
+    const finish = (merged: string, what: string): void => {
+      if (a.created && contentEmpty(a.format, merged)) {
+        rmSync(a.path);
+        pruneEmptyDirs(dirname(a.path), root);
+        notes.push(`removed ${a.path} (created by the install, empty after removing our ${what})`);
+      } else {
+        writeAtomic(a.path, merged);
+        notes.push(`removed our ${what} from ${a.path}`);
+      }
+    };
     if (a.format === "markdown") {
       const r = removeMarkdownRegion(existing, a.region.recordedText ?? "");
       if (r.status === "conflict") {
@@ -220,14 +272,11 @@ export function uninstall(
         notes.push(`conflict: ${a.path} (our region was edited; left in place)`);
         continue;
       }
-      writeAtomic(a.path, r.merged);
-      notes.push(`removed our region from ${a.path}`);
+      finish(r.merged, "region");
     } else if (a.format === "json") {
-      writeAtomic(a.path, removeJsonKeys(existing, a.region.keyPaths ?? []));
-      notes.push(`removed our keys from ${a.path}`);
+      finish(removeJsonKeys(existing, a.region.keyPaths ?? []), "keys");
     } else if (a.format === "toml") {
-      writeAtomic(a.path, removeTomlKeys(existing, a.region.keyPaths ?? []));
-      notes.push(`removed our keys from ${a.path}`);
+      finish(removeTomlKeys(existing, a.region.keyPaths ?? []), "keys");
     }
   }
 

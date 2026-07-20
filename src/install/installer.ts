@@ -17,8 +17,13 @@ function leafPaths(obj: Json, prefix: string, out: string[]): void {
   for (const k of Object.keys(obj)) {
     const v = obj[k];
     const p = prefix ? prefix + "." + k : k;
-    if (v && typeof v === "object" && !Array.isArray(v)) leafPaths(v as Json, p, out);
-    else out.push(p);
+    // An empty object is a leaf: it has no paths beneath it, but the key itself
+    // must be owned or an `env: {}` we wrote survives every uninstall.
+    if (v && typeof v === "object" && !Array.isArray(v) && Object.keys(v as Json).length > 0) {
+      leafPaths(v as Json, p, out);
+    } else {
+      out.push(p);
+    }
   }
 }
 
@@ -40,7 +45,19 @@ export function payloadFromEmitted(files: string[]): PayloadArtifact[] {
         obj = {};
       }
       const keyPaths: string[] = [];
-      leafPaths(obj, "", keyPaths);
+      // MCP server entries are wholly ours, so own mcpServers.<name> (mcp_servers
+      // in TOML) as one subtree each: uninstall then removes the whole entry, env
+      // and all, and never strands a husk. Everything else stays leaf-owned so a
+      // user's sibling keys are never swept up.
+      const rest: Json = { ...obj };
+      for (const topKey of ["mcpServers", "mcp_servers"]) {
+        const sub = obj[topKey];
+        if (sub && typeof sub === "object" && !Array.isArray(sub)) {
+          for (const name of Object.keys(sub as Json)) keyPaths.push(`${topKey}.${name}`);
+          delete rest[topKey];
+        }
+      }
+      leafPaths(rest, "", keyPaths);
       artifacts.push({ path, format: fmt, json: obj, jsonKeyPaths: keyPaths });
     }
   }
