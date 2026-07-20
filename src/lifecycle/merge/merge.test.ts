@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parse as parseToml } from "smol-toml";
-import { mergeJsonAddOnly, removeJsonKeys } from "./json.ts";
+import { mergeJsonAddOnly, mergeJsonWithRecord, removeJsonKeys } from "./json.ts";
 import { mergeTomlAddOnly, removeTomlKeys } from "./toml.ts";
 
 interface McpJson {
@@ -52,4 +52,30 @@ test("json remove prunes now-empty parents", () => {
     removeJsonKeys('{"mcpServers":{"recall":{"command":"recall"}}}', ["mcpServers.recall"]),
   ) as McpJson;
   assert.ok(!o.mcpServers, "empty mcpServers pruned");
+});
+
+test("recorded values let the merge repair an owned key the user never touched", () => {
+  const r = mergeJsonWithRecord(
+    '{"mcpServers":{"recall":{"command":"recall"}}}',
+    { mcpServers: { recall: { command: "recall-mcp" } } },
+    { mcpServers: { recall: { command: "recall" } } },
+  );
+  assert.deepEqual(r.replacedKeys, ["mcpServers.recall.command"]);
+  assert.deepEqual(r.collisions, []);
+  const o = JSON.parse(r.merged) as { mcpServers: { recall: { command: string } } };
+  assert.equal(o.mcpServers.recall.command, "recall-mcp");
+});
+
+test("a user-edited owned key stays preserved and reported, even with recorded values", () => {
+  const r = mergeJsonWithRecord('{"x":"user"}', { x: "new" }, { x: "old" });
+  assert.deepEqual(r.collisions, ["x"]);
+  assert.deepEqual(r.replacedKeys, []);
+  assert.equal((JSON.parse(r.merged) as { x: string }).x, "user");
+});
+
+test("without recorded values the merge stays strictly add-only", () => {
+  const r = mergeJsonWithRecord('{"x":"whatever"}', { x: "new" }, undefined);
+  assert.deepEqual(r.collisions, ["x"]);
+  assert.deepEqual(r.replacedKeys, []);
+  assert.equal((JSON.parse(r.merged) as { x: string }).x, "whatever");
 });

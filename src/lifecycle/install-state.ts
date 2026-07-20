@@ -16,7 +16,9 @@ import { join, dirname } from "node:path";
 import { sha256 } from "./hash.ts";
 import type { InstallState, InstallRecord } from "./types.ts";
 
-export const SCHEMA_VERSION = 1;
+// 2: artifacts gained `created` and regions gained `recordedJson` (both optional;
+// version-1 records read fine and simply behave conservatively without them).
+export const SCHEMA_VERSION = 2;
 
 export function stateDir(): string {
   return join(homedir(), ".conduct-platform");

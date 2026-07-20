@@ -20,6 +20,11 @@ export interface OwnedRegion {
   // markdown: the exact last-written region text. json/toml: the dotted key paths we own.
   recordedText?: string;
   keyPaths?: string[];
+  // json/toml: the exact object we last merged in, the structured counterpart of
+  // recordedText. Update compares the on-disk value of an owned key against this
+  // to tell "our own prior write" (replace in place) from "the user's edit"
+  // (preserve and report). Absent on records from older installs: add-only.
+  recordedJson?: Record<string, unknown>;
   hash: string; // sha256 of the canonical owned content, for divergence detection
 }
 

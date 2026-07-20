@@ -29,8 +29,8 @@ import {
 } from "./install-state.ts";
 import { collisionState } from "./collision.ts";
 import { upsertMarkdownRegion, removeMarkdownRegion } from "./merge/markdown.ts";
-import { mergeJsonAddOnly, removeJsonKeys, type Json } from "./merge/json.ts";
-import { mergeTomlAddOnly, removeTomlKeys } from "./merge/toml.ts";
+import { mergeJsonWithRecord, removeJsonKeys, type Json } from "./merge/json.ts";
+import { mergeTomlWithRecord, removeTomlKeys } from "./merge/toml.ts";
 
 export interface PayloadArtifact {
   path: string;
@@ -129,26 +129,29 @@ export function install(
         hash: hashCanonical(pa.markdownRegion ?? ""),
       };
       notes.push(`${cs}: ${r.status} markdown region in ${pa.path}`);
-    } else if (pa.format === "json") {
-      const r = mergeJsonAddOnly(existing, pa.json ?? {});
+    } else if (pa.format === "json" || pa.format === "toml") {
+      // The recorded prior object is what lets update REPAIR an owned value we
+      // shipped wrong: on-disk == recorded means ours-untouched (replace);
+      // anything else is the user's (preserve, report). A prior record without
+      // recordedJson cannot attribute values, so it stays add-only and says so.
+      const priorArt = prior?.artifacts.find((x) => x.path === pa.path);
+      const merge = pa.format === "json" ? mergeJsonWithRecord : mergeTomlWithRecord;
+      const r = merge(existing, pa.json ?? {}, priorArt?.region.recordedJson);
       merged = r.merged;
       collisions.push(...r.collisions);
       region = {
-        format: "json",
+        format: pa.format,
         keyPaths: pa.jsonKeyPaths ?? [],
+        recordedJson: pa.json ?? {},
         hash: hashCanonical(JSON.stringify(pa.json ?? {})),
       };
-      notes.push(`${cs}: merged ${r.addedKeys.length} json key(s) into ${pa.path}`);
-    } else if (pa.format === "toml") {
-      const r = mergeTomlAddOnly(existing, pa.json ?? {});
-      merged = r.merged;
-      collisions.push(...r.collisions);
-      region = {
-        format: "toml",
-        keyPaths: pa.jsonKeyPaths ?? [],
-        hash: hashCanonical(JSON.stringify(pa.json ?? {})),
-      };
-      notes.push(`${cs}: merged ${r.addedKeys.length} toml key(s) into ${pa.path}`);
+      const repaired = r.replacedKeys.length ? `, repaired ${r.replacedKeys.length} owned` : "";
+      notes.push(`${cs}: merged ${r.addedKeys.length} ${pa.format} key(s)${repaired} into ${pa.path}`);
+      if (priorArt && !priorArt.region.recordedJson && r.collisions.length) {
+        notes.push(
+          `${pa.path}: the prior install predates recorded values; differing key(s) left as-is (${r.collisions.slice(0, 3).join(", ")}); uninstall + install to repair`,
+        );
+      }
     } else {
       notes.push(`skipped ${pa.path}: unknown format ${pa.format}`);
       continue;

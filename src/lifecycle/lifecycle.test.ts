@@ -199,3 +199,46 @@ test("created-file deletion survives an update in between (created carries forwa
   assert.ok(!existsSync(join(dir, "CLAUDE.md")), "still deleted after an update");
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("update repairs a shipped-wrong owned json value the user never touched", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath); // ships command "recall"
+  const fixed = payload(dir);
+  fixed.artifacts[1]!.json = { mcpServers: { recall: { command: "recall-mcp", args: [] } } };
+  const r = install(fixed, DATE, statePath);
+  const mcp = JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8"));
+  assert.equal(mcp.mcpServers.recall.command, "recall-mcp", "owned value repaired in place");
+  assert.equal(r.collisions.length, 0, "a repair of our own prior write is not a collision");
+  assert.ok(r.notes.some((n) => /repaired 1 owned/.test(n)), "repair reported honestly");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("update preserves a user-edited owned json value and reports the collision", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  const edited = JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8"));
+  edited.mcpServers.recall.command = "my-fork";
+  writeFileSync(join(dir, ".mcp.json"), JSON.stringify(edited), "utf8");
+  const fixed = payload(dir);
+  fixed.artifacts[1]!.json = { mcpServers: { recall: { command: "recall-mcp", args: [] } } };
+  const r = install(fixed, DATE, statePath);
+  const mcp = JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8"));
+  assert.equal(mcp.mcpServers.recall.command, "my-fork", "the user's edit wins");
+  assert.ok(r.collisions.includes("mcpServers.recall.command"), "and is reported as theirs");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a record from before recorded values stays add-only and says so", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  const raw = JSON.parse(readFileSync(statePath, "utf8"));
+  for (const a of raw.installs[0].artifacts) delete a.region.recordedJson; // a v1-era record
+  writeFileSync(statePath, JSON.stringify(raw), "utf8");
+  const fixed = payload(dir);
+  fixed.artifacts[1]!.json = { mcpServers: { recall: { command: "recall-mcp", args: [] } } };
+  const r = install(fixed, DATE, statePath);
+  const mcp = JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8"));
+  assert.equal(mcp.mcpServers.recall.command, "recall", "no attribution, no overwrite");
+  assert.ok(r.notes.some((n) => /predates recorded values/.test(n)), "the limit is named");
+  rmSync(dir, { recursive: true, force: true });
+});

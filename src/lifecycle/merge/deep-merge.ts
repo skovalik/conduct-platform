@@ -10,6 +10,46 @@ export function isPlainObject(v: unknown): v is Json {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
+export interface MergeCounts {
+  added: string[];
+  replaced: string[];
+  collisions: string[];
+}
+
+// Merge with an optional memory of what we wrote last time. Without `recorded`
+// this is exactly the add-only merge. With it, an existing key whose on-disk
+// value equals our recorded prior write is OURS untouched, so a changed payload
+// value replaces it in place (the repair path update used to lack); a value that
+// matches neither is the user's and is preserved and reported as a collision.
+export function deepMergeRecorded(
+  target: Json,
+  source: Json,
+  recorded: Json | undefined,
+  prefix: string,
+  out: MergeCounts,
+): void {
+  for (const k of Object.keys(source)) {
+    const path = prefix ? prefix + "." + k : k;
+    const sv = source[k];
+    const tv = target[k];
+    const rv = recorded === undefined ? undefined : recorded[k];
+    if (isPlainObject(sv) && isPlainObject(tv)) {
+      deepMergeRecorded(tv, sv, isPlainObject(rv) ? rv : undefined, path, out);
+    } else if (!(k in target)) {
+      target[k] = sv;
+      out.added.push(path);
+    } else if (JSON.stringify(tv) === JSON.stringify(sv)) {
+      // already the value we want: nothing to do
+    } else if (recorded !== undefined && k in recorded && JSON.stringify(tv) === JSON.stringify(rv)) {
+      target[k] = sv;
+      out.replaced.push(path);
+    } else {
+      out.collisions.push(path);
+      // the user's value (or one we cannot attribute): preserve
+    }
+  }
+}
+
 export function deepMergeAddOnly(
   target: Json,
   source: Json,
@@ -17,20 +57,7 @@ export function deepMergeAddOnly(
   added: string[],
   collisions: string[],
 ): void {
-  for (const k of Object.keys(source)) {
-    const path = prefix ? prefix + "." + k : k;
-    const sv = source[k];
-    const tv = target[k];
-    if (isPlainObject(sv) && isPlainObject(tv)) {
-      deepMergeAddOnly(tv, sv, path, added, collisions);
-    } else if (k in target) {
-      if (JSON.stringify(tv) !== JSON.stringify(sv)) collisions.push(path);
-      // identical or colliding: preserve the user's value
-    } else {
-      target[k] = sv;
-      added.push(path);
-    }
-  }
+  deepMergeRecorded(target, source, undefined, prefix, { added, replaced: [], collisions });
 }
 
 export function deletePath(obj: Json, parts: string[]): void {
