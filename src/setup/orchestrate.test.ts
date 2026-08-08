@@ -112,6 +112,62 @@ test("uninstall removes our content and the record", () => {
   rmSync(dest, { recursive: true, force: true });
 });
 
+test("uninstall backs up removed content outside the workspace before deleting it", () => {
+  const dest = destDir();
+  const stateDir = mkdtempSync(join(tmpdir(), "cp-state-"));
+  const statePath = join(stateDir, "install-state.json");
+  const base = {
+    root: dest,
+    scope: "project" as const,
+    harness: "claude",
+    tokenMap: TOKENS,
+    tiers: ["core" as const],
+    committedAt: "2026-06-16",
+    packageRoot: REPO,
+    statePath,
+    emitRunner: FAIL_RUNNER,
+  };
+  runVerb("install", base);
+  const before = readFileSync(join(dest, "AGENTS.md"), "utf8");
+
+  const un = runVerb("uninstall", base);
+  const backupNote = un.notes.find((n) => n.startsWith("backup:"));
+  assert.ok(backupNote, "backup note present: " + JSON.stringify(un.notes));
+  const backupDir = backupNote!.match(/saved to (\S+);/)?.[1];
+  assert.ok(backupDir, "backup dir path parsed from the note");
+  assert.ok(!backupDir!.startsWith(dest), "backup lives outside the destination workspace");
+  assert.ok(backupNote!.includes("restore with:"), "note includes a restore command");
+  assert.equal(
+    readFileSync(join(backupDir!, "AGENTS.md"), "utf8"),
+    before,
+    "backed-up AGENTS.md is byte-identical to the pre-uninstall file",
+  );
+
+  rmSync(dest, { recursive: true, force: true });
+  rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("no-op uninstall (no install record) creates no stray backup directory", () => {
+  const dest = destDir();
+  const stateDir = mkdtempSync(join(tmpdir(), "cp-state-"));
+  const statePath = join(stateDir, "install-state.json");
+  const un = runVerb("uninstall", {
+    root: dest,
+    scope: "project",
+    harness: "claude",
+    tokenMap: TOKENS,
+    tiers: ["core"],
+    committedAt: "2026-06-16",
+    packageRoot: REPO,
+    statePath,
+  });
+  assert.ok(un.notes.some((n) => /nothing to uninstall/.test(n)), "no-op reported");
+  assert.ok(!un.notes.some((n) => n.startsWith("backup:")), "no backup note on a no-op");
+  assert.ok(!existsSync(join(stateDir, "backups")), "no backup directory created");
+  rmSync(dest, { recursive: true, force: true });
+  rmSync(stateDir, { recursive: true, force: true });
+});
+
 test("hook: native SessionStart wired with the launcher installed (claude)", () => {
   const dest = destDir();
   const report = runSetup({

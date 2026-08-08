@@ -46,6 +46,7 @@ import {
   type PayloadArtifact,
   type OpResult,
 } from "../lifecycle/lifecycle.ts";
+import { statePath as defaultStatePath } from "../lifecycle/install-state.ts";
 import { verifyInstall, type VerifyResult } from "../verify/gate.ts";
 import { discoverabilitySheet } from "../onboarding/discoverability.ts";
 import { renderGuidedRun } from "../onboarding/guided-run.ts";
@@ -103,6 +104,14 @@ function onboarding(): Onboarding {
     guidedRun: renderGuidedRun(),
     ruleOffer: renderOffer(),
   };
+}
+
+// Sits beside the install-state ledger, never inside the destination. Timestamped
+// by committedAt rather than Date.now(): this codebase never invents a date.
+function backupDirFor(input: SetupInput): string {
+  const base = dirname(input.statePath ?? defaultStatePath());
+  const tag = `${input.root}::${input.harness}`.replace(/[\\/:]+/g, "_").replace(/^_+/, "");
+  return join(base, "backups", `${input.committedAt}_${tag}`);
 }
 
 // install (and update: the lifecycle replaces our recorded regions in place).
@@ -239,7 +248,12 @@ export function runSetup(input: SetupInput): SetupReport {
     const installedPaths = op.record?.artifacts.map((a) => a.path) ?? [];
     const verify = verifyInstall(dest, { files: installedPaths });
     if (!verify.allPass) {
-      const rb = lifecycleUninstall(dest, input.harness, {}, input.statePath);
+      const rb = lifecycleUninstall(
+        dest,
+        input.harness,
+        { backupDir: backupDirFor(input) },
+        input.statePath,
+      );
       notes.push("verification gate failed; rolled back the install (nothing verified left behind).");
       notes.push(...rb.notes);
     }
@@ -268,7 +282,12 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
       return { ...runSetup(input), verb };
     case "uninstall":
     case "rollback": {
-      const op = lifecycleUninstall(input.root, input.harness, {}, input.statePath);
+      const op = lifecycleUninstall(
+        input.root,
+        input.harness,
+        { backupDir: backupDirFor(input) },
+        input.statePath,
+      );
       // Remove the conduct-owned hook launcher (copied directly, not a lifecycle
       // artifact). Best-effort; absent is fine.
       try {

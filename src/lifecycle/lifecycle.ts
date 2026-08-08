@@ -13,7 +13,7 @@ import {
   renameSync,
   copyFileSync,
 } from "node:fs";
-import { dirname, join, basename } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Scope, ArtifactFormat, Artifact, InstallRecord } from "./types.ts";
 import { hashCanonical } from "./hash.ts";
@@ -195,6 +195,7 @@ export function uninstall(
   }
 
   const preserve = new Set(opts.preserve ?? []);
+  let backedUp = 0;
   for (const a of rec.artifacts) {
     if (preserve.has(a.path)) {
       notes.push(`preserved (never delete): ${a.path}`);
@@ -206,9 +207,13 @@ export function uninstall(
       continue;
     }
     if (opts.backupDir) {
-      if (!existsSync(opts.backupDir)) mkdirSync(opts.backupDir, { recursive: true });
+      // Keyed by path relative to root, not basename: same-named artifacts in
+      // different subdirectories would otherwise overwrite each other's backup.
+      const dest = join(opts.backupDir, relative(root, a.path));
       try {
-        copyFileSync(a.path, join(opts.backupDir, basename(a.path)));
+        mkdirSync(dirname(dest), { recursive: true });
+        copyFileSync(a.path, dest);
+        backedUp++;
       } catch {
         // best-effort backup
       }
@@ -229,6 +234,13 @@ export function uninstall(
       writeAtomic(a.path, removeTomlKeys(existing, a.region.keyPaths ?? []));
       notes.push(`removed our keys from ${a.path}`);
     }
+  }
+
+  if (opts.backupDir && backedUp > 0) {
+    // Paths go through argv (after `--`), not the -e source string: a Windows
+    // path's backslashes would otherwise be read as string-literal escapes.
+    const restore = `node -e "require('node:fs').cpSync(process.argv[1], process.argv[2], {recursive:true})" -- "${opts.backupDir}" "${root}"`;
+    notes.push(`backup: ${backedUp} file(s) saved to ${opts.backupDir}; restore with: ${restore}`);
   }
 
   removeInstall(state, root, harness);

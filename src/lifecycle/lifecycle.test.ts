@@ -152,3 +152,102 @@ test("uninstall honors an explicit preserve-list", () => {
   assert.ok(mcp.mcpServers.recall, "preserved file left untouched");
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("uninstall with a backupDir saves removed content, byte-identical to pre-uninstall", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  const beforeMd = readFileSync(join(dir, "CLAUDE.md"), "utf8");
+  const beforeJson = readFileSync(join(dir, ".mcp.json"), "utf8");
+
+  const backupDir = mkdtempSync(join(tmpdir(), "cp-backup-"));
+  uninstall(dir, "claude", { backupDir }, statePath);
+
+  assert.equal(
+    readFileSync(join(backupDir, "CLAUDE.md"), "utf8"),
+    beforeMd,
+    "markdown backup byte-identical to the pre-uninstall file",
+  );
+  assert.equal(
+    readFileSync(join(backupDir, ".mcp.json"), "utf8"),
+    beforeJson,
+    "json backup byte-identical to the pre-uninstall file",
+  );
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(backupDir, { recursive: true, force: true });
+});
+
+test("backup keeps subdirectory structure so same-named files in different dirs don't collide", () => {
+  const { dir, statePath } = tmp();
+  const p: Payload = {
+    harness: "claude",
+    scope: "project",
+    root: dir,
+    formatVersion: "0.0.0",
+    tokenMap: {},
+    artifacts: [
+      { path: join(dir, "memory", "wiki", "note.md"), format: "markdown", markdownRegion: "# Wiki\n\nWiki note." },
+      {
+        path: join(dir, "memory", "sessions", "note.md"),
+        format: "markdown",
+        markdownRegion: "# Session\n\nSession note.",
+      },
+    ],
+  };
+  install(p, DATE, statePath);
+  const wikiBefore = readFileSync(join(dir, "memory", "wiki", "note.md"), "utf8");
+  const sessionsBefore = readFileSync(join(dir, "memory", "sessions", "note.md"), "utf8");
+  assert.notEqual(wikiBefore, sessionsBefore, "fixture sanity: the two artifacts start out distinct");
+
+  const backupDir = mkdtempSync(join(tmpdir(), "cp-backup-"));
+  uninstall(dir, "claude", { backupDir }, statePath);
+
+  const wikiBackup = readFileSync(join(backupDir, "memory", "wiki", "note.md"), "utf8");
+  const sessionsBackup = readFileSync(join(backupDir, "memory", "sessions", "note.md"), "utf8");
+  assert.equal(wikiBackup, wikiBefore, "memory/wiki/note.md backed up intact");
+  assert.equal(sessionsBackup, sessionsBefore, "memory/sessions/note.md backed up intact");
+  assert.notEqual(wikiBackup, sessionsBackup, "same-basename backups did not overwrite each other");
+
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(backupDir, { recursive: true, force: true });
+});
+
+test("a no-op uninstall (no install record) creates no backup directory", () => {
+  const { dir, statePath } = tmp();
+  const backupDir = join(dir, "_would_be_backup");
+  const u = uninstall(dir, "claude", { backupDir }, statePath);
+  assert.ok(u.notes.some((n) => /nothing to uninstall/.test(n)), "no-op reported");
+  assert.ok(!existsSync(backupDir), "no backup directory created for a no-op uninstall");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("uninstall notes report the backup location and a restore command", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  const backupDir = mkdtempSync(join(tmpdir(), "cp-backup-"));
+  const u = uninstall(dir, "claude", { backupDir }, statePath);
+  const note = u.notes.find((n) => n.startsWith("backup:"));
+  assert.ok(note, "a backup note was pushed: " + JSON.stringify(u.notes));
+  assert.ok(note!.includes(backupDir), "note names the backup location");
+  assert.ok(/restore with:/.test(note!), "note includes a restore command");
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(backupDir, { recursive: true, force: true });
+});
+
+test("a backupDir that cannot be written does not block removal (best-effort backup)", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+
+  // A file where a directory needs to go fails mkdirSync deterministically,
+  // on every OS, without relying on permission bits.
+  const blockedBackupDir = join(dir, "_blocked_backup");
+  writeFileSync(blockedBackupDir, "not a directory", "utf8");
+
+  const u = uninstall(dir, "claude", { backupDir: blockedBackupDir }, statePath);
+
+  const md = readFileSync(join(dir, "CLAUDE.md"), "utf8");
+  assert.ok(!md.includes("Plan before code"), "region removed despite the failed backup");
+  const mcp = JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8"));
+  assert.ok(!mcp.mcpServers?.recall, "json keys removed despite the failed backup");
+  assert.ok(!u.notes.some((n) => n.startsWith("backup:")), "no success note when nothing was backed up");
+  rmSync(dir, { recursive: true, force: true });
+});
