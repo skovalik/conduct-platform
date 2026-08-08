@@ -46,6 +46,7 @@ import {
   type PayloadArtifact,
   type OpResult,
 } from "../lifecycle/lifecycle.ts";
+import { readState, findInstall } from "../lifecycle/install-state.ts";
 import { verifyInstall, type VerifyResult } from "../verify/gate.ts";
 import { discoverabilitySheet } from "../onboarding/discoverability.ts";
 import { renderGuidedRun } from "../onboarding/guided-run.ts";
@@ -258,14 +259,31 @@ export function runSetup(input: SetupInput): SetupReport {
   }
 }
 
-// Verb dispatch. install/update/resume run the (idempotent) install; uninstall and
-// rollback remove only our recorded content; rules re-asserts without file changes.
+// Verb dispatch. install/update always run the install; resume short-circuits
+// first if the record already committed, so it doesn't redo the whole pipeline
+// for nothing; uninstall/rollback remove recorded content; rules is a no-op.
 export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
   switch (verb) {
     case "install":
     case "update":
-    case "resume":
       return { ...runSetup(input), verb };
+    case "resume": {
+      // Not calling lifecycle's resume(): it needs a built Payload, which
+      // doesn't exist until the staging/emit pipeline below has run.
+      const { state } = readState(input.statePath);
+      const rec = findInstall(state, input.root, input.harness);
+      if (rec && rec.commitPoint) {
+        return {
+          verb,
+          op: { record: rec, conflicts: [], collisions: [], notes: ["already complete"] },
+          offers: buildToolOffers(input.tiers),
+          usedFallback: false,
+          onboarding: onboarding(),
+          notes: ["already complete"],
+        };
+      }
+      return { ...runSetup(input), verb };
+    }
     case "uninstall":
     case "rollback": {
       const op = lifecycleUninstall(input.root, input.harness, {}, input.statePath);

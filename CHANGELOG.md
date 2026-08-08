@@ -22,6 +22,7 @@ All notable changes to conduct-platform. The release helper (`scripts/release.mj
 - Fixed the recall MCP wiring in the manifest and the canonical `mcp.json`: launch via the `recall-mcp` console script (shipped by recall 0.2.0 and newer). The bare `recall` command defaults to its `search` subcommand and never serves MCP.
 - Fixed the voice MCP wiring the same way: launch via the `voice-mcp` console script (shipped by voice 0.2.0 and newer); the bare `voice` command is the CLI and never serves MCP. Wiring handshake-verified on the home harness.
 - CLI doc corrected: `scope` is recorded but does not change emitted paths; project scope is the supported path, and a harness-config-dir root emits a layout Claude Code does not read.
+- `resume` now short-circuits on an already-complete install (checks the record before staging anything) instead of always re-running the full install pipeline; a crashed install (commitPoint false) still resumes exactly as before.
 
 ## 0.0.0
 

@@ -6,7 +6,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, statSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -109,6 +109,101 @@ test("uninstall removes our content and the record", () => {
   const un = runVerb("uninstall", base);
   assert.ok(un.op, "uninstall ran");
   assert.ok(un.notes.some((n) => /removed/.test(n)), "removed our content");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("install and update verbs still route through the full pipeline unchanged", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest,
+    scope: "project" as const,
+    harness: "claude",
+    tokenMap: TOKENS,
+    tiers: ["core" as const],
+    committedAt: "2026-06-16",
+    packageRoot: REPO,
+    statePath,
+    emitRunner: FAIL_RUNNER,
+  };
+  const installed = runVerb("install", base);
+  assert.equal(installed.verb, "install");
+  assert.ok(installed.op?.record?.commitPoint, "install committed");
+  assert.equal(installed.usedFallback, true, "install ran the pipeline (used the fallback)");
+  assert.ok(installed.verify?.allPass, "install gate passes");
+
+  const updated = runVerb("update", base);
+  assert.equal(updated.verb, "update");
+  assert.ok(updated.op?.record?.commitPoint, "update committed");
+  assert.equal(updated.usedFallback, true, "update ran the pipeline (used the fallback)");
+  assert.ok(updated.verify?.allPass, "update gate passes");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("resume completes a crashed install (commitPoint false), same end state as install", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest,
+    scope: "project" as const,
+    harness: "claude",
+    tokenMap: TOKENS,
+    tiers: ["core" as const],
+    committedAt: "2026-06-16",
+    packageRoot: REPO,
+    statePath,
+    emitRunner: FAIL_RUNNER,
+  };
+  runVerb("install", base);
+  // Simulate a crash: the commit-point write never landed.
+  const raw = JSON.parse(readFileSync(statePath, "utf8"));
+  raw.installs[0].commitPoint = false;
+  writeFileSync(statePath, JSON.stringify(raw), "utf8");
+
+  const resumed = runVerb("resume", base);
+  assert.equal(resumed.verb, "resume");
+  assert.ok(resumed.op?.record?.commitPoint, "resume flipped the commit point back to true");
+  assert.equal(resumed.usedFallback, true, "resume ran the real pipeline for a crashed record");
+  assert.ok(existsSync(join(dest, "AGENTS.md")), "rules floor present after resume");
+  assert.ok(resumed.verify?.allPass, "gate passes after resume: " + JSON.stringify(resumed.verify?.checks));
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("resume on an already-complete install short-circuits without touching artifacts", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest,
+    scope: "project" as const,
+    harness: "claude",
+    tokenMap: TOKENS,
+    tiers: ["core" as const],
+    committedAt: "2026-06-16",
+    packageRoot: REPO,
+    statePath,
+    emitRunner: FAIL_RUNNER,
+  };
+  const installed = runVerb("install", base);
+  assert.ok(installed.op?.record?.commitPoint, "install committed (baseline)");
+  assert.equal(installed.usedFallback, true, "baseline install used the fallback");
+
+  const agentsPath = join(dest, "AGENTS.md");
+  const contentBefore = readFileSync(agentsPath, "utf8");
+  const mtimeBefore = statSync(agentsPath).mtimeMs;
+
+  const resumed = runVerb("resume", base);
+  assert.equal(resumed.verb, "resume");
+  assert.deepEqual(resumed.notes, ["already complete"], "no staging/emit/merge notes, only the short-circuit note");
+  assert.equal(resumed.op?.notes[0], "already complete");
+  assert.equal(
+    resumed.usedFallback,
+    false,
+    "the emit pipeline never ran (a real run would have set this true, per the baseline)",
+  );
+  assert.equal(resumed.verify, undefined, "no re-verify on the short-circuit path");
+
+  assert.equal(readFileSync(agentsPath, "utf8"), contentBefore, "artifact content untouched");
+  assert.equal(statSync(agentsPath).mtimeMs, mtimeBefore, "artifact not rewritten (mtime unchanged)");
   rmSync(dest, { recursive: true, force: true });
 });
 
