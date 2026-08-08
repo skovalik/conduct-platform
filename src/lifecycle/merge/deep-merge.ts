@@ -6,6 +6,10 @@
 
 export type Json = Record<string, unknown>;
 
+// "conflict": the existing file could not be parsed, so the caller must skip
+// the write rather than silently discard whatever it holds.
+export type ParseStatus = "ok" | "conflict";
+
 export function isPlainObject(v: unknown): v is Json {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }

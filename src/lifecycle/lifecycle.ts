@@ -127,6 +127,11 @@ export function install(
       notes.push(`${cs}: ${r.status} markdown region in ${pa.path}`);
     } else if (pa.format === "json") {
       const r = mergeJsonAddOnly(existing, pa.json ?? {});
+      if (r.status === "conflict") {
+        conflicts.push(pa.path);
+        notes.push(`conflict: ${pa.path} (existing file could not be parsed; left untouched)`);
+        continue;
+      }
       merged = r.merged;
       collisions.push(...r.collisions);
       region = {
@@ -137,6 +142,11 @@ export function install(
       notes.push(`${cs}: merged ${r.addedKeys.length} json key(s) into ${pa.path}`);
     } else if (pa.format === "toml") {
       const r = mergeTomlAddOnly(existing, pa.json ?? {});
+      if (r.status === "conflict") {
+        conflicts.push(pa.path);
+        notes.push(`conflict: ${pa.path} (existing file could not be parsed; left untouched)`);
+        continue;
+      }
       merged = r.merged;
       collisions.push(...r.collisions);
       region = {
@@ -223,10 +233,22 @@ export function uninstall(
       writeAtomic(a.path, r.merged);
       notes.push(`removed our region from ${a.path}`);
     } else if (a.format === "json") {
-      writeAtomic(a.path, removeJsonKeys(existing, a.region.keyPaths ?? []));
+      const r = removeJsonKeys(existing, a.region.keyPaths ?? []);
+      if (r.status === "conflict") {
+        conflicts.push(a.path);
+        notes.push(`conflict: ${a.path} (existing file could not be parsed; left untouched)`);
+        continue;
+      }
+      writeAtomic(a.path, r.merged);
       notes.push(`removed our keys from ${a.path}`);
     } else if (a.format === "toml") {
-      writeAtomic(a.path, removeTomlKeys(existing, a.region.keyPaths ?? []));
+      const r = removeTomlKeys(existing, a.region.keyPaths ?? []);
+      if (r.status === "conflict") {
+        conflicts.push(a.path);
+        notes.push(`conflict: ${a.path} (existing file could not be parsed; left untouched)`);
+        continue;
+      }
+      writeAtomic(a.path, r.merged);
       notes.push(`removed our keys from ${a.path}`);
     }
   }

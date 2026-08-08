@@ -5,34 +5,41 @@
 // clobbered.
 
 import { parse, stringify } from "smol-toml";
-import { type Json, deepMergeAddOnly, deletePath } from "./deep-merge.ts";
+import { type Json, type ParseStatus, deepMergeAddOnly, deletePath } from "./deep-merge.ts";
 
 export interface TomlMergeResult {
   merged: string;
   addedKeys: string[];
   collisions: string[];
+  status: ParseStatus;
 }
 
+// Unparseable non-empty content is a conflict, not an empty base — see ParseStatus.
 export function mergeTomlAddOnly(existing: string, ours: Json): TomlMergeResult {
-  let base: Json = {};
+  let base: Json;
   try {
     base = existing.trim() ? (parse(existing) as Json) : {};
   } catch {
-    base = {};
+    return { merged: existing, addedKeys: [], collisions: [], status: "conflict" };
   }
   const added: string[] = [];
   const collisions: string[] = [];
   deepMergeAddOnly(base, ours, "", added, collisions);
-  return { merged: stringify(base) + "\n", addedKeys: added, collisions };
+  return { merged: stringify(base) + "\n", addedKeys: added, collisions, status: "ok" };
 }
 
-export function removeTomlKeys(existing: string, keyPaths: string[]): string {
-  let base: Json = {};
+export interface TomlRemoveResult {
+  merged: string;
+  status: ParseStatus;
+}
+
+export function removeTomlKeys(existing: string, keyPaths: string[]): TomlRemoveResult {
+  let base: Json;
   try {
     base = existing.trim() ? (parse(existing) as Json) : {};
   } catch {
-    return existing;
+    return { merged: existing, status: "conflict" };
   }
   for (const p of keyPaths) deletePath(base, p.split("."));
-  return stringify(base) + "\n";
+  return { merged: stringify(base) + "\n", status: "ok" };
 }

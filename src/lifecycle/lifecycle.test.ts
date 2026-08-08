@@ -82,6 +82,20 @@ test("json merge never clobbers the user's existing servers", () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("install leaves a malformed destination file untouched and reports a conflict", () => {
+  const { dir, statePath } = tmp();
+  const malformedTrailingComma = '{"mcpServers":{"mine":{"command":"x"},}}';
+  writeFileSync(join(dir, ".mcp.json"), malformedTrailingComma, "utf8");
+  const r = install(payload(dir), DATE, statePath);
+  assert.ok(r.conflicts.includes(join(dir, ".mcp.json")), "malformed file flagged as conflict");
+  assert.equal(
+    readFileSync(join(dir, ".mcp.json"), "utf8"),
+    malformedTrailingComma,
+    "malformed file left byte-for-byte untouched",
+  );
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("re-install (update) replaces our region in place, no duplication", () => {
   const { dir, statePath } = tmp();
   install(payload(dir), DATE, statePath);
