@@ -22,8 +22,18 @@ Verbs: `install` (default), `update` (re-applies; replaces our recorded regions
 in place), `uninstall` (removes only our content), `resume` (completes a crashed
 install), `rollback` (removes a partial), `rules` (re-asserts, no file changes).
 
-Exit code: `0` on success, `1` if the verification gate failed (and the install
-was rolled back), `2` on a usage or input error.
+Exit code:
+
+| Code | Meaning |
+|---|---|
+| `0` | Success. |
+| `1` | The verification gate failed; the install was rolled back. |
+| `2` | Usage or input error. |
+| `3` | Applied, but one or more artifacts were skipped over a conflict (`op.conflicts` in the report). The gate still passed. |
+
+`1` takes priority over `3`: a rolled-back install is never reported as a
+partial success. The printed JSON report is the same either way — the exit
+code is only for a caller that checks the status without reading the body.
 
 ## The input JSON
 

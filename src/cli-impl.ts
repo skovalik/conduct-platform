@@ -2,10 +2,12 @@
 // The CLI entry (run via bin/cli.mjs, which adds --experimental-strip-types). It is
 // non-interactive by design: the agent gathers the token map and per-tool consent
 // interactively per the bootstrap procedure, then passes them as a JSON input, and
-// this applies the deterministic install. Exit 1 if the verification gate fails.
+// this applies the deterministic install. Exit code: see exitCodeFor in
+// ./cli-exit-code.ts.
 
 import { readFileSync } from "node:fs";
 import { runVerb, type SetupVerb, type SetupInput } from "./setup/orchestrate.ts";
+import { exitCodeFor } from "./cli-exit-code.ts";
 
 const VERBS = new Set(["install", "update", "uninstall", "resume", "rollback", "rules"]);
 
@@ -40,4 +42,4 @@ if (!input.committedAt) {
 
 const report = runVerb(verb as SetupVerb, input);
 console.log(JSON.stringify(report, null, 2));
-process.exit(report.verify && !report.verify.allPass ? 1 : 0);
+process.exit(exitCodeFor(report));
