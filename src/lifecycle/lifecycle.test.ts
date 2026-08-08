@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { install, uninstall, resume, type Payload } from "./lifecycle.ts";
-import { readState } from "./install-state.ts";
+import { readState, writeState } from "./install-state.ts";
 
 const DATE = "2026-06-16";
 const REGION = "## Operating Rules\n\nPlan before code. Verify your theories.";
@@ -132,9 +132,9 @@ test("a user edit inside our region is detected as a conflict on update", () => 
 test("resume completes after a simulated crash (commitPoint false)", () => {
   const { dir, statePath } = tmp();
   install(payload(dir), DATE, statePath);
-  const raw = JSON.parse(readFileSync(statePath, "utf8"));
-  raw.installs[0].commitPoint = false; // pretend the commit-point write never happened
-  writeFileSync(statePath, JSON.stringify(raw), "utf8");
+  const { state } = readState(statePath);
+  state.installs[0]!.commitPoint = false; // pretend the commit-point write never happened
+  writeState(state, statePath); // a legitimate write: recomputes the fingerprint
   resume(payload(dir), DATE, statePath);
   assert.equal(
     readState(statePath).state.installs[0]!.commitPoint,
@@ -150,5 +150,99 @@ test("uninstall honors an explicit preserve-list", () => {
   uninstall(dir, "claude", { preserve: [join(dir, ".mcp.json")] }, statePath);
   const mcp = JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8"));
   assert.ok(mcp.mcpServers.recall, "preserved file left untouched");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// install/uninstall/resume must refuse on ReadResult.corrupt rather than
+// proceed on an effectively-empty state and overwrite it.
+
+test("install proceeds normally when no state file exists (absent is not corrupt)", () => {
+  const { dir, statePath } = tmp();
+  assert.ok(!existsSync(statePath), "no state file yet");
+  const r = install(payload(dir), DATE, statePath);
+  assert.ok(r.record, "install proceeded and returned a record");
+  assert.equal(readState(statePath).corrupt, false);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("install proceeds normally over a valid state file (regression guard)", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  const r = install(payload(dir, "## Operating Rules\n\nSecond pass."), DATE, statePath);
+  assert.ok(r.record, "second install proceeded");
+  assert.ok(!r.notes.some((n) => /corrupt/i.test(n)));
+  assert.ok(readFileSync(join(dir, "CLAUDE.md"), "utf8").includes("Second pass."));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a truncated, unparseable state file makes install refuse, with no writes", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath); // a real, valuable prior record
+  const before = readFileSync(statePath, "utf8");
+  writeFileSync(statePath, before.slice(0, 10), "utf8"); // truncate mid-JSON
+  const corruptRaw = readFileSync(statePath, "utf8");
+
+  const otherDir = mkdtempSync(join(tmpdir(), "cp-lifecycle-"));
+  const r = install(payload(otherDir, "## Operating Rules\n\nA different install."), DATE, statePath);
+
+  assert.equal(r.record, undefined, "refused: no record produced");
+  assert.ok(
+    r.notes.some((n) => /corrupt/i.test(n) && n.includes(statePath)),
+    "note names the state file and mentions corruption",
+  );
+  assert.equal(readFileSync(statePath, "utf8"), corruptRaw, "state file untouched (no writeState on refusal)");
+  assert.ok(!existsSync(join(otherDir, "CLAUDE.md")), "no artifact write occurred for the refused install");
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(otherDir, { recursive: true, force: true });
+});
+
+test("a hand-edited (fingerprint-mismatched) state file makes install refuse the same way", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  const raw = JSON.parse(readFileSync(statePath, "utf8"));
+  raw.schemaVersion = 2; // hand edit without recomputing selfFingerprint
+  writeFileSync(statePath, JSON.stringify(raw), "utf8");
+  const tamperedRaw = readFileSync(statePath, "utf8");
+
+  const r = install(payload(dir, "## Operating Rules\n\nAfter tamper."), DATE, statePath);
+  assert.equal(r.record, undefined, "refused: no record produced");
+  assert.ok(r.notes.some((n) => /corrupt/i.test(n)));
+  assert.equal(readFileSync(statePath, "utf8"), tamperedRaw, "state file untouched");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("resume refuses on a fingerprint-mismatched state file, even when the tampered record looks complete", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath); // commitPoint already true
+  const raw = JSON.parse(readFileSync(statePath, "utf8"));
+  raw.schemaVersion = 2; // hand edit without recomputing selfFingerprint
+  writeFileSync(statePath, JSON.stringify(raw), "utf8");
+
+  const r = resume(payload(dir), DATE, statePath);
+  assert.ok(
+    !r.notes.includes("already complete"),
+    "must not trust a tampered record's commitPoint",
+  );
+  assert.ok(r.notes.some((n) => /corrupt/i.test(n)));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("uninstall refuses on a corrupt state file instead of reporting nothing to uninstall", () => {
+  const { dir, statePath } = tmp();
+  writeFileSync(join(dir, "CLAUDE.md"), "# Mine\n\nKeep me.\n", "utf8");
+  install(payload(dir), DATE, statePath);
+  const before = readFileSync(join(dir, "CLAUDE.md"), "utf8");
+  writeFileSync(statePath, "{not json", "utf8");
+
+  const u = uninstall(dir, "claude", {}, statePath);
+  assert.ok(
+    u.notes.some((n) => /corrupt/i.test(n)),
+    "reports corruption rather than a clean 'nothing to uninstall'",
+  );
+  assert.ok(
+    !u.notes.includes("nothing to uninstall (no install record)"),
+    "must not mask corruption as an absent record",
+  );
+  assert.equal(readFileSync(join(dir, "CLAUDE.md"), "utf8"), before, "prior file left untouched");
   rmSync(dir, { recursive: true, force: true });
 });

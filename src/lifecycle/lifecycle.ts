@@ -23,6 +23,7 @@ import {
   findInstall,
   upsertInstall,
   removeInstall,
+  statePath as defaultStatePath,
 } from "./install-state.ts";
 import { collisionState } from "./collision.ts";
 import { upsertMarkdownRegion, removeMarkdownRegion } from "./merge/markdown.ts";
@@ -77,6 +78,21 @@ function priorRegionText(
   return a?.region.recordedText ?? "";
 }
 
+// Corrupt state must refuse before any write, or we'd silently overwrite the
+// history it held. Absent is not corrupt -- readState() treats a missing file
+// as a valid empty state.
+function refusedForCorruptState(statePath: string | undefined): OpResult {
+  const path = statePath ?? defaultStatePath();
+  return {
+    conflicts: [],
+    collisions: [],
+    notes: [
+      `refused: install-state at ${path} could not be validated (corrupt or hand-edited); nothing was changed. ` +
+        `Inspect the file, or remove it to start a fresh install-state (any harnesses it was tracking will need to be re-installed).`,
+    ],
+  };
+}
+
 // install also serves as update: when a prior record exists, the recorded region
 // text drives a replace rather than an insert.
 export function install(
@@ -84,7 +100,8 @@ export function install(
   committedAt: string,
   statePath?: string,
 ): OpResult {
-  const { state } = readState(statePath);
+  const { state, corrupt } = readState(statePath);
+  if (corrupt) return refusedForCorruptState(statePath);
   const prior = findInstall(state, payload.root, payload.harness);
   const conflicts: string[] = [];
   const collisions: string[] = [];
@@ -184,7 +201,8 @@ export function uninstall(
   opts: UninstallOptions = {},
   statePath?: string,
 ): OpResult {
-  const { state } = readState(statePath);
+  const { state, corrupt } = readState(statePath);
+  if (corrupt) return refusedForCorruptState(statePath);
   const rec = findInstall(state, root, harness);
   const conflicts: string[] = [];
   const collisions: string[] = [];
@@ -244,7 +262,8 @@ export function resume(
   committedAt: string,
   statePath?: string,
 ): OpResult {
-  const { state } = readState(statePath);
+  const { state, corrupt } = readState(statePath);
+  if (corrupt) return refusedForCorruptState(statePath);
   const rec = findInstall(state, payload.root, payload.harness);
   if (rec && rec.commitPoint) {
     return { record: rec, conflicts: [], collisions: [], notes: ["already complete"] };
