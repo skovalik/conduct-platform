@@ -404,22 +404,29 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
         if (uninstallPending.length > 0) {
           // Re-running the pipeline here would REINSTALL what a conflicted
           // uninstall already removed; the pending operation is an uninstall.
+          // That refusal is scoped to those artifacts, not the whole record,
+          // so install-direction conflicts still belong in the report.
+          const installPending = rec.artifacts.filter((a) => a.standingConflict === "install");
+          const notes = [
+            "a conflicted uninstall stands; repair the listed file(s), then re-run uninstall (resume will not reinstall them)",
+          ];
+          if (installPending.length > 0) {
+            notes.push(
+              `install-direction conflict(s) also stand: ${installPending.map((a) => a.path).join(", ")}; repair them too, then resume again once the uninstall above is resolved`,
+            );
+          }
           return {
             verb,
             op: {
               record: rec,
-              conflicts: uninstallPending.map((a) => a.path),
+              conflicts: [...uninstallPending, ...installPending].map((a) => a.path),
               collisions: [],
-              notes: [
-                "a conflicted uninstall stands; repair the listed file(s), then re-run uninstall (resume will not reinstall them)",
-              ],
+              notes,
             },
             offers: [],
             usedFallback: false,
             onboarding: onboarding(),
-            notes: [
-              "a conflicted uninstall stands; repair the listed file(s), then re-run uninstall (resume will not reinstall them)",
-            ],
+            notes,
             errors: [],
           };
         }
