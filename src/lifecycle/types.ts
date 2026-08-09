@@ -38,6 +38,12 @@ export interface Artifact {
   // may then delete the file once removing our content leaves it empty, instead
   // of leaving a husk. Absent on records from older installs: never delete.
   created?: boolean;
+  // A conflict outcome that must outlive the OpResult: the artifact could not be
+  // applied ("install": merge skipped, entry carries the prior region data) or
+  // could not be removed ("uninstall": divergence or parse failure left it in
+  // place). Resume, doctor, uninstall, and the exit-code module read this.
+  // Cleared only by a later verb of the SAME direction succeeding on the path.
+  standingConflict?: "install" | "uninstall";
 }
 
 export interface InstallRecord {

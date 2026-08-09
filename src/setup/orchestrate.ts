@@ -85,6 +85,32 @@ export interface SetupReport {
   usedFallback: boolean;
   onboarding: Onboarding;
   notes: string[];
+  // Refusals: the verb declined to act and wrote nothing (corrupt install
+  // state, disallowed transition). Non-empty errors means NO lifecycle write
+  // started and any verify present is not evidence of anything. The CLI maps
+  // this to its own exit code so scripts never read a refusal as success.
+  errors: string[];
+}
+
+// A refusal report: nothing staged, nothing written, nothing verified.
+function refuse(verb: SetupVerb, message: string): SetupReport {
+  return {
+    verb,
+    offers: [],
+    usedFallback: false,
+    onboarding: onboarding(),
+    notes: [],
+    errors: [message],
+  };
+}
+
+function corruptStateMessage(path: string | undefined): string {
+  const p = path ?? "~/.conduct-platform/install-state.json";
+  return (
+    `install state at ${p} could not be validated (parse failure or fingerprint mismatch); ` +
+    `refusing to act on it. Inspect the file, or delete it to start fresh ` +
+    `(harnesses it tracked will need reinstalling).`
+  );
 }
 
 const SEEDED = new Set(["CONTINUE_HERE"]); // seeded, not filled at install
@@ -109,6 +135,12 @@ function onboarding(): Onboarding {
 
 // install (and update: the lifecycle replaces our recorded regions in place).
 export function runSetup(input: SetupInput): SetupReport {
+  // Refuse a corrupt install state BEFORE staging: acting on the empty
+  // fallback state would misread an update as a first install (and the gate,
+  // run over a refusal's empty artifact list, would pass vacuously green).
+  const pre = readState(input.statePath);
+  if (pre.corrupt) return refuse("install", corruptStateMessage(input.statePath));
+
   const pkg = input.packageRoot ?? process.cwd();
   const accepted = input.acceptedTools ?? [];
   const dest = input.root;
@@ -238,7 +270,12 @@ export function runSetup(input: SetupInput): SetupReport {
     // 8. verify, scoped to ONLY our installed artifacts (never the user's tree).
     // The lifecycle commits as its last write, so we gate after and roll back on
     // failure: a failed gate never leaves a verified-looking install behind.
-    const installedPaths = op.record?.artifacts.map((a) => a.path) ?? [];
+    // Standing-conflict entries are EXCLUDED: those files are the user's
+    // untouched content, and a marker- or secret-shaped string in a file this
+    // run deliberately did not write must not flip a conflict-skip into a
+    // gate-fail rollback. They surface through op.conflicts instead.
+    const installedPaths =
+      op.record?.artifacts.filter((a) => !a.standingConflict).map((a) => a.path) ?? [];
     const verify = verifyInstall(dest, { files: installedPaths, mcpHandshake: input.verifyMcp !== false });
     if (!verify.allPass) {
       const rb = lifecycleUninstall(dest, input.harness, {}, input.statePath);
@@ -254,6 +291,7 @@ export function runSetup(input: SetupInput): SetupReport {
       usedFallback: emit.usedFallback,
       onboarding: onboarding(),
       notes,
+      errors: op.refused ? [op.refused] : [],
     };
   } finally {
     rmSync(staging, { recursive: true, force: true });
@@ -270,14 +308,23 @@ export function runDoctor(input: SetupInput): SetupReport {
   const notes: string[] = [];
   if (!rec) {
     notes.push("doctor: no install record for this root and harness; nothing to check");
-    return { verb: "doctor", offers: [], usedFallback: false, onboarding: onboarding(), notes };
+    return { verb: "doctor", offers: [], usedFallback: false, onboarding: onboarding(), notes, errors: [] };
   }
-  const files = rec.artifacts.map((a) => a.path);
+  const files = rec.artifacts.filter((a) => !a.standingConflict).map((a) => a.path);
   const verify = verifyInstall(input.root, { files, mcpHandshake: true });
   notes.push(
     `doctor: ${verify.allPass ? "all checks pass" : "issues found"} across ${files.length} recorded artifact(s); nothing was changed`,
   );
-  return { verb: "doctor", verify, offers: [], usedFallback: false, onboarding: onboarding(), notes };
+  for (const a of rec.artifacts) {
+    if (a.standingConflict) {
+      notes.push(
+        a.standingConflict === "install"
+          ? `standing conflict (install): ${a.path} never received our content; repair the file, then run resume`
+          : `standing conflict (uninstall): ${a.path} still holds our content; repair the file, then re-run uninstall`,
+      );
+    }
+  }
+  return { verb: "doctor", verify, offers: [], usedFallback: false, onboarding: onboarding(), notes, errors: [] };
 }
 
 // Verb dispatch. install/update/resume run the (idempotent) install; uninstall and
@@ -293,6 +340,10 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
       return runDoctor(input);
     case "uninstall":
     case "rollback": {
+      // Refuse a corrupt state before ANY write, including the launcher
+      // removal below: a refused uninstall must truly write nothing.
+      const pre = readState(input.statePath);
+      if (pre.corrupt) return refuse(verb, corruptStateMessage(input.statePath));
       const op = lifecycleUninstall(input.root, input.harness, {}, input.statePath);
       // Remove the conduct-owned hook launcher (copied directly, not a lifecycle
       // artifact). Best-effort; absent is fine.
@@ -301,7 +352,15 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
       } catch {
         // nothing to remove
       }
-      return { verb, op, offers: [], usedFallback: false, onboarding: onboarding(), notes: op.notes };
+      return {
+        verb,
+        op,
+        offers: [],
+        usedFallback: false,
+        onboarding: onboarding(),
+        notes: op.notes,
+        errors: op.refused ? [op.refused] : [],
+      };
     }
     case "rules":
       return {
@@ -310,6 +369,7 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
         usedFallback: false,
         onboarding: onboarding(),
         notes: ["rules re-asserted into the session (no file changes)"],
+        errors: [],
       };
   }
 }

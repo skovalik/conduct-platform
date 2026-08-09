@@ -54,6 +54,10 @@ export interface OpResult {
   conflicts: string[]; // paths where our region diverged (user edited it)
   collisions: string[]; // json leaf paths where the user's value was preserved
   notes: string[];
+  // A refusal: the verb declined to act (corrupt state, disallowed transition)
+  // and wrote NOTHING. The orchestrator lifts this into SetupReport.errors so
+  // scripted callers see a distinct outcome instead of vacuous success.
+  refused?: string;
 }
 
 function readFileOr(path: string, fallback: string): string {
@@ -80,6 +84,16 @@ function priorRegionText(
   return a?.region.recordedText ?? "";
 }
 
+// Replace the record entry at this path, or add it. The record is seeded from
+// the prior install, so a processed artifact REPLACES its seeded entry (which
+// also clears an install-direction standingConflict on success), while
+// unprocessed seeds stay tracked.
+function upsertArtifact(rec: InstallRecord, art: Artifact): void {
+  const idx = rec.artifacts.findIndex((a) => a.path === art.path);
+  if (idx >= 0) rec.artifacts[idx] = art;
+  else rec.artifacts.push(art);
+}
+
 // install also serves as update: when a prior record exists, the recorded region
 // text drives a replace rather than an insert.
 export function install(
@@ -101,7 +115,13 @@ export function install(
     formatVersion: payload.formatVersion,
     tokenMap: payload.tokenMap,
     committedAt,
-    artifacts: [],
+    // Seed the prior entries so the ledger-open write below does not destroy the
+    // carry-forward source on disk: a crash mid-update would otherwise leave
+    // resume seeing an empty record and misreading the update as a first
+    // install (synthesizing not-owned entries for keys we own). Each entry is
+    // replaced as its artifact processes; entries whose paths left the payload
+    // remain tracked (stale but removable) rather than becoming orphans.
+    artifacts: prior ? prior.artifacts.map((a) => ({ ...a, region: { ...a.region } })) : [],
     commitPoint: false,
   };
   upsertInstall(state, rec);
@@ -120,6 +140,25 @@ export function install(
       if (r.status === "conflict") {
         conflicts.push(pa.path);
         notes.push(`conflict: ${pa.path} (our markdown region was edited)`);
+        // The outcome must outlive this OpResult: flag the carried prior entry
+        // (its ownership data stays byte-for-byte), or record a fresh entry
+        // that owns nothing when there is no prior (first-install conflict).
+        const seeded = rec.artifacts.find((a) => a.path === pa.path);
+        if (seeded) {
+          seeded.standingConflict = "install";
+        } else {
+          upsertArtifact(rec, {
+            path: pa.path,
+            format: "markdown",
+            sha256: hashCanonical(pa.markdownRegion ?? ""), // the intended content, never written
+            region: { format: "markdown", recordedText: "", hash: hashCanonical("") },
+            writtenAndVerified: false,
+            created: false,
+            standingConflict: "install",
+          });
+        }
+        upsertInstall(state, rec);
+        writeState(state, statePath);
         continue;
       }
       merged = r.merged;
@@ -160,7 +199,7 @@ export function install(
     writeAtomic(pa.path, merged);
     const verify = readFileOr(pa.path, "");
     const writtenAndVerified = hashCanonical(verify) === hashCanonical(merged);
-    rec.artifacts.push({
+    upsertArtifact(rec, {
       path: pa.path,
       format: pa.format,
       sha256: hashCanonical(verify),
@@ -237,6 +276,10 @@ export function uninstall(
   }
 
   const preserve = new Set(opts.preserve ?? []);
+  // Entries that could NOT be removed stay in a retained record (with an
+  // uninstall-direction standingConflict), so a repaired retry can finish and
+  // no owned key is ever stranded untracked. Resolved entries drop here.
+  const retained: Artifact[] = [];
   for (const a of rec.artifacts) {
     if (preserve.has(a.path)) {
       notes.push(`preserved (never delete): ${a.path}`);
@@ -273,6 +316,7 @@ export function uninstall(
       if (r.status === "conflict") {
         conflicts.push(a.path);
         notes.push(`conflict: ${a.path} (our region was edited; left in place)`);
+        retained.push({ ...a, region: { ...a.region }, standingConflict: "uninstall" });
         continue;
       }
       finish(r.merged, "region");
@@ -283,8 +327,17 @@ export function uninstall(
     }
   }
 
-  removeInstall(state, root, harness);
-  writeState(state, statePath); // record removed last
+  if (retained.length > 0) {
+    rec.artifacts = retained;
+    upsertInstall(state, rec);
+    writeState(state, statePath);
+    notes.push(
+      `uninstall incomplete: ${retained.length} artifact(s) in conflict; record retained so a repaired re-run can finish`,
+    );
+  } else {
+    removeInstall(state, root, harness);
+    writeState(state, statePath); // record removed last
+  }
   return { conflicts, collisions, notes };
 }
 

@@ -18,7 +18,12 @@ import type { InstallState, InstallRecord } from "./types.ts";
 
 // 2: artifacts gained `created` and regions gained `recordedJson` (both optional;
 // version-1 records read fine and simply behave conservatively without them).
-export const SCHEMA_VERSION = 2;
+// 3: artifacts gained `standingConflict` (a conflict outcome that survives the
+// OpResult). The enterprise profile field and the bundled-tools ledger ride this
+// same version when their arcs land. All additions optional; older records read
+// fine. writeState stamps the current version on every write, so an upgraded
+// file declares the shape it actually holds.
+export const SCHEMA_VERSION = 3;
 
 export function stateDir(): string {
   return join(homedir(), ".conduct-platform");
@@ -55,7 +60,10 @@ export function readState(path: string = statePath()): ReadResult {
 export function writeState(state: InstallState, path: string = statePath()): void {
   const dir = dirname(path);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  const out: InstallState = { ...state, selfFingerprint: "" };
+  // Stamp the schema version on every write: the spread otherwise carries an old
+  // number forward forever, leaving upgraded files declaring a shape they no
+  // longer hold (the version would be inert documentation).
+  const out: InstallState = { ...state, schemaVersion: SCHEMA_VERSION, selfFingerprint: "" };
   out.selfFingerprint = fingerprint(out);
   const tmp = path + ".tmp";
   writeFileSync(tmp, JSON.stringify(out, null, 2) + "\n", "utf8");

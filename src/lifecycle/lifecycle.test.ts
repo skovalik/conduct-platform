@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { install, uninstall, resume, type Payload } from "./lifecycle.ts";
-import { readState } from "./install-state.ts";
+import { readState, writeState, SCHEMA_VERSION } from "./install-state.ts";
 
 const DATE = "2026-06-16";
 const REGION = "## Operating Rules\n\nPlan before code. Verify your theories.";
@@ -240,5 +240,80 @@ test("a record from before recorded values stays add-only and says so", () => {
   const mcp = JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8"));
   assert.equal(mcp.mcpServers.recall.command, "recall", "no attribution, no overwrite");
   assert.ok(r.notes.some((n) => /predates recorded values/.test(n)), "the limit is named");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// --- item 0: persistent-outcome record shape (hardening pass, commit A) ---
+
+test("writeState stamps the current schema version on every write", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  const declared = JSON.parse(readFileSync(statePath, "utf8")).schemaVersion;
+  assert.equal(declared, SCHEMA_VERSION, "fresh state declares the current version");
+  const { state } = readState(statePath);
+  state.schemaVersion = 2; // simulate a file upgraded from an older era
+  writeState(state, statePath);
+  const restamped = JSON.parse(readFileSync(statePath, "utf8")).schemaVersion;
+  assert.equal(restamped, SCHEMA_VERSION, "write restamps an old declared version");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("update conflict carries the prior entry forward with an install-direction flag", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  // User edits our region so the update cannot find the recorded text.
+  const md = readFileSync(join(dir, "CLAUDE.md"), "utf8");
+  writeFileSync(join(dir, "CLAUDE.md"), md.replace("Plan before code", "MY OWN EDIT"), "utf8");
+  const r = install(payload(dir), DATE, statePath);
+  assert.equal(r.conflicts.length, 1, "the edited artifact conflicts");
+  const rec = readState(statePath).state.installs[0]!;
+  const carried = rec.artifacts.find((a) => a.path.endsWith("CLAUDE.md"))!;
+  assert.equal(carried.standingConflict, "install", "flagged with direction");
+  assert.equal(carried.region.recordedText, REGION.trimEnd(), "prior ownership data intact");
+  const other = rec.artifacts.find((a) => a.path.endsWith(".mcp.json"))!;
+  assert.equal(other.standingConflict, undefined, "clean artifact carries no flag");
+  assert.equal(rec.commitPoint, true, "the run still commits");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("conflicted uninstall retains only the unresolved entry; a repaired re-run finishes", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  const md = readFileSync(join(dir, "CLAUDE.md"), "utf8");
+  writeFileSync(join(dir, "CLAUDE.md"), md.replace("Plan before code", "MY OWN EDIT"), "utf8");
+  const r1 = uninstall(dir, "claude", {}, statePath);
+  assert.equal(r1.conflicts.length, 1, "edited region refuses removal");
+  const st1 = readState(statePath).state;
+  assert.equal(st1.installs.length, 1, "record retained while a conflict stands");
+  assert.equal(st1.installs[0]!.artifacts.length, 1, "resolved entries dropped at retention");
+  assert.equal(st1.installs[0]!.artifacts[0]!.standingConflict, "uninstall");
+  assert.ok(r1.notes.some((n) => /record retained/.test(n)), "retention is named");
+  // Repair: restore the recorded region text, then re-run uninstall.
+  const edited = readFileSync(join(dir, "CLAUDE.md"), "utf8");
+  writeFileSync(join(dir, "CLAUDE.md"), edited.replace("MY OWN EDIT", "Plan before code"), "utf8");
+  const r2 = uninstall(dir, "claude", {}, statePath);
+  assert.equal(r2.conflicts.length, 0, "repaired region removes cleanly");
+  assert.equal(readState(statePath).state.installs.length, 0, "record dropped once resolved");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a crash after ledger-open leaves the prior entries on disk for resume", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  const before = readState(statePath).state.installs[0]!;
+  assert.equal(before.artifacts.length, 2);
+  // Simulate the ledger-open write of a second run crashing before any artifact
+  // processes: seed exactly what install() writes at open (prior entries carried,
+  // commitPoint false), then check the on-disk record still holds the ownership
+  // data resume needs.
+  const { state } = readState(statePath);
+  state.installs[0] = { ...before, artifacts: before.artifacts.map((a) => ({ ...a })), commitPoint: false };
+  writeState(state, statePath);
+  const onDisk = readState(statePath).state.installs[0]!;
+  assert.equal(onDisk.artifacts.length, 2, "prior entries survive the open write");
+  assert.ok(onDisk.artifacts.every((a) => a.region.hash), "ownership data intact");
+  const r = resume(payload(dir), DATE, statePath);
+  assert.equal(r.conflicts.length, 0, "resume completes the interrupted update");
+  assert.equal(readState(statePath).state.installs[0]!.commitPoint, true);
   rmSync(dir, { recursive: true, force: true });
 });

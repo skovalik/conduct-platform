@@ -6,7 +6,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -137,5 +137,85 @@ test("hook: a non-hook-capable harness gets the AGENTS.md banner", () => {
   });
   const agents = readFileSync(join(dest, "AGENTS.md"), "utf8");
   assert.ok(agents.includes("run the setup command"), "banner applied for a non-hook harness");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+// --- item 0: refusal channel + gate exclusion (hardening pass, commit A) ---
+
+test("a corrupt install state refuses every verb through errors, before any write", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest,
+    scope: "project" as const,
+    harness: "claude",
+    tokenMap: TOKENS,
+    tiers: ["core" as const],
+    acceptedTools: [],
+    committedAt: "2026-06-16",
+    packageRoot: REPO,
+    statePath,
+    emitRunner: FAIL_RUNNER,
+    verifyMcp: false,
+  };
+  // A real state file, then a fingerprint tamper (parses fine, fails validation).
+  runSetup(base);
+  const tampered = readFileSync(statePath, "utf8").replace(
+    /"selfFingerprint": "[0-9a-f]+"/,
+    '"selfFingerprint": "deadbeef"',
+  );
+  writeFileSync(statePath, tampered, "utf8");
+  rmSync(join(dest, "AGENTS.md"), { force: true });
+
+  const r1 = runSetup(base);
+  assert.ok(r1.errors.length > 0, "install refuses: " + JSON.stringify(r1.errors));
+  assert.equal(r1.op, undefined, "no lifecycle write started");
+  assert.equal(r1.verify, undefined, "no vacuously green verify attached");
+  assert.ok(!existsSync(join(dest, "AGENTS.md")), "nothing was staged or merged");
+
+  const launcher = join(dest, ".conduct-platform", "hooks");
+  mkdirSync(launcher, { recursive: true });
+  writeFileSync(join(launcher, "keep.cmd"), "x", "utf8");
+  const r2 = runVerb("uninstall", base);
+  assert.ok(r2.errors.length > 0, "uninstall refuses");
+  assert.ok(existsSync(join(launcher, "keep.cmd")), "refused uninstall wrote nothing: launcher intact");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("a standing-conflict artifact is excluded from the gate scan (exit-3 never becomes a rollback)", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest,
+    scope: "project" as const,
+    harness: "claude",
+    tokenMap: TOKENS,
+    tiers: ["core" as const],
+    acceptedTools: [],
+    committedAt: "2026-06-16",
+    packageRoot: REPO,
+    statePath,
+    emitRunner: FAIL_RUNNER,
+    verifyMcp: false,
+  };
+  runSetup(base);
+  // The user edits our region AND introduces a marker-shaped string the gate
+  // would flag; the update conflicts, the entry is flagged, and the gate must
+  // skip the file rather than fail the whole run over content we never wrote.
+  const agents = join(dest, "AGENTS.md");
+  const edited = readFileSync(agents, "utf8").replace(
+    "Plan before code",
+    "Plan before ${INJECTED} code (my edit)",
+  );
+  writeFileSync(agents, edited, "utf8");
+  const r = runSetup(base);
+  assert.ok(r.op!.conflicts.includes(agents), "edited region conflicts");
+  const rec = r.op!.record!;
+  const flagged = rec.artifacts.find((a) => a.path === agents)!;
+  assert.equal(flagged.standingConflict, "install", "entry flagged with direction");
+  assert.ok(
+    r.verify!.allPass,
+    "gate passes by excluding the flagged file: " + JSON.stringify(r.verify!.checks),
+  );
   rmSync(dest, { recursive: true, force: true });
 });
