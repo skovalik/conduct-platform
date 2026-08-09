@@ -427,3 +427,75 @@ test("resume with a standing uninstall conflict refuses to reinstall; points at 
   assert.equal(readFileSync(agents, "utf8"), agentsAfterUninstall, "the conflicted file untouched");
   rmSync(dest, { recursive: true, force: true });
 });
+
+test("resume reports both an uninstall-direction AND an install-direction conflict when both stand", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS,
+    tiers: ["core" as const], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  runVerb("install", { ...base, hook: true });
+
+  // User edits the hook command in settings.json: the owned key diverges, so
+  // the next uninstall retains it with an uninstall-direction conflict.
+  const cfgPath = join(dest, ".claude", "settings.json");
+  const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+  cfg.hooks.SessionStart[0].hooks[0].command = "user-edited-command";
+  writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
+  const un = runVerb("uninstall", { ...base, hook: true });
+  assert.ok(un.op!.conflicts.includes(cfgPath), "uninstall left the hook config in conflict");
+
+  // hook: false drops the config path from this payload; its standing
+  // conflict carries forward untouched since install only revisits paths in
+  // the current payload.
+  runVerb("install", { ...base, hook: false });
+
+  // User edits AGENTS.md inside our recorded region: the next install can no
+  // longer find the recorded text, so it flags an install-direction conflict.
+  const agents = join(dest, "AGENTS.md");
+  writeFileSync(
+    agents,
+    readFileSync(agents, "utf8").replace("Plan before code", "Plan before code MY EDIT"),
+    "utf8",
+  );
+  runVerb("install", { ...base, hook: false });
+
+  const r = runVerb("resume", { ...base, hook: false });
+  assert.ok(
+    r.op!.conflicts.includes(cfgPath),
+    "uninstall-direction conflict still reported: " + JSON.stringify(r.op!.conflicts),
+  );
+  assert.ok(
+    r.op!.conflicts.includes(agents),
+    "install-direction conflict also reported: " + JSON.stringify(r.op!.conflicts),
+  );
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("resume with a standing uninstall conflict still refuses to run the pipeline (regression guard)", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS,
+    tiers: ["core" as const], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  runVerb("install", { ...base, hook: true });
+  const cfgPath = join(dest, ".claude", "settings.json");
+  const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+  cfg.hooks.SessionStart[0].hooks[0].command = "user-edited-command";
+  writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
+  runVerb("uninstall", { ...base, hook: true });
+
+  const memoryGone = !existsSync(join(dest, "memory", "MEMORY.md"));
+  const r = runVerb("resume", { ...base, hook: false });
+  assert.equal(
+    !existsSync(join(dest, "memory", "MEMORY.md")),
+    memoryGone,
+    "resume did NOT reinstall what the uninstall removed",
+  );
+  assert.ok(r.op!.conflicts.includes(cfgPath), "the standing conflict is still reported");
+  rmSync(dest, { recursive: true, force: true });
+});
