@@ -6,7 +6,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -121,9 +121,36 @@ test("hook: native SessionStart wired with the launcher installed (claude)", () 
   });
   assert.ok(existsSync(join(dest, ".conduct-platform", "hooks", "run-hook.cmd")), "launcher installed");
   assert.ok(existsSync(join(dest, ".conduct-platform", "hooks", "session-start")), "session-start installed");
-  const cfg = readFileSync(join(dest, ".claude", "hooks", "hooks.json"), "utf8");
+  const cfg = readFileSync(join(dest, ".claude", "settings.json"), "utf8");
   assert.ok(cfg.includes("run-hook.cmd"), "hook config references the installed launcher");
+  const parsed = JSON.parse(cfg) as { hooks?: { SessionStart?: unknown } };
+  assert.ok(parsed.hooks?.SessionStart, "SessionStart key present under hooks");
   assert.ok(report.verify?.allPass, "gate passes with the hook: " + JSON.stringify(report.verify?.checks));
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("hook: merging into a pre-existing .claude/settings.json preserves the user's content (P1)", () => {
+  const dest = destDir();
+  mkdirSync(join(dest, ".claude"), { recursive: true });
+  const userSettings = {
+    permissions: { allow: ["Bash(npm test)"] },
+    hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo pre" }] }] },
+  };
+  writeFileSync(join(dest, ".claude", "settings.json"), JSON.stringify(userSettings, null, 2) + "\n", "utf8");
+
+  runSetup({
+    root: dest, scope: "project", harness: "claude", tokenMap: TOKENS,
+    tiers: ["core"], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath: join(dest, "_state.json"), emitRunner: FAIL_RUNNER, hook: true,
+  });
+
+  const after = JSON.parse(readFileSync(join(dest, ".claude", "settings.json"), "utf8")) as {
+    permissions?: { allow?: string[] };
+    hooks?: { PreToolUse?: unknown[]; SessionStart?: unknown[] };
+  };
+  assert.deepEqual(after.permissions, userSettings.permissions, "user's permissions block survived the merge");
+  assert.deepEqual(after.hooks?.PreToolUse, userSettings.hooks.PreToolUse, "user's existing hook survived the merge");
+  assert.ok(after.hooks?.SessionStart, "our SessionStart hook was added");
   rmSync(dest, { recursive: true, force: true });
 });
 

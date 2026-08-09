@@ -60,3 +60,10 @@ test("only Claude Code's hook shape is runtime-verified; others are docs-level",
   assert.equal(emitHook("codex").confidence, "docs-level");
   assert.equal(emitHook("gemini").confidence, "docs-level");
 });
+
+test("claudeHook config targets .claude/settings.json with a SessionStart entry", () => {
+  const e = emitHook("claude");
+  assert.equal(e.configPath, ".claude/settings.json");
+  const cfg = e.config as { hooks: { SessionStart: unknown } };
+  assert.ok(cfg.hooks.SessionStart, "hooks.SessionStart key present");
+});

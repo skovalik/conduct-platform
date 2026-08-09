@@ -33,13 +33,15 @@ export interface HookEmit {
   banner?: string;
 }
 
-// Claude Code: hooks.json with a SessionStart matcher invoking the launcher.
+// Claude Code reads hooks from the "hooks" key in settings.json — there is no
+// standalone .claude/hooks/hooks.json location — so this MERGES into
+// settings.json instead of overwriting it.
 function claudeHook(command: string): HookEmit {
   return {
     harness: "claude",
     supportsHooks: true,
     confidence: "runtime-verified",
-    configPath: ".claude/hooks/hooks.json",
+    configPath: ".claude/settings.json",
     config: {
       hooks: {
         SessionStart: [
