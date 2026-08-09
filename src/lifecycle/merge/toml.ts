@@ -5,13 +5,17 @@
 // clobbered.
 
 import { parse, stringify } from "smol-toml";
-import { type Json, deepMergeRecorded, deletePath } from "./deep-merge.ts";
+import { type Json, type ParseStatus, deepMergeRecorded, deletePath } from "./deep-merge.ts";
+import type { RemoveKeysResult } from "./json.ts";
 
 export interface TomlMergeResult {
   merged: string;
   addedKeys: string[];
   replacedKeys: string[]; // owned keys repaired in place (recorded prior value matched)
   collisions: string[];
+  // "parse-conflict": non-empty unparseable existing content; merged is the
+  // ORIGINAL content untouched (the empty-base fallback silently wiped it).
+  status: ParseStatus;
 }
 
 export function mergeTomlWithRecord(
@@ -23,7 +27,7 @@ export function mergeTomlWithRecord(
   try {
     base = existing.trim() ? (parse(existing) as Json) : {};
   } catch {
-    base = {};
+    return { merged: existing, addedKeys: [], replacedKeys: [], collisions: [], status: "parse-conflict" };
   }
   const out = { added: [] as string[], replaced: [] as string[], collisions: [] as string[] };
   deepMergeRecorded(base, ours, recorded, "", out);
@@ -32,6 +36,7 @@ export function mergeTomlWithRecord(
     addedKeys: out.added,
     replacedKeys: out.replaced,
     collisions: out.collisions,
+    status: "ok",
   };
 }
 
@@ -39,13 +44,13 @@ export function mergeTomlAddOnly(existing: string, ours: Json): TomlMergeResult 
   return mergeTomlWithRecord(existing, ours, undefined);
 }
 
-export function removeTomlKeys(existing: string, keyPaths: string[]): string {
+export function removeTomlKeys(existing: string, keyPaths: string[]): RemoveKeysResult {
   let base: Json = {};
   try {
     base = existing.trim() ? (parse(existing) as Json) : {};
   } catch {
-    return existing;
+    return { merged: existing, status: "parse-conflict" };
   }
   for (const p of keyPaths) deletePath(base, p.split("."));
-  return stringify(base) + "\n";
+  return { merged: stringify(base) + "\n", status: "ok" };
 }

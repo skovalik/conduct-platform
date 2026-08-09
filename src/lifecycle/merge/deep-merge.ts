@@ -6,6 +6,12 @@
 
 export type Json = Record<string, unknown>;
 
+// Outcome of parsing the EXISTING destination content before a merge or a key
+// removal. Unparseable non-empty content is a conflict: the user's file is
+// preserved byte-for-byte and reported, never silently treated as empty (which
+// wiped it) or silently skipped. An empty file is a normal empty base.
+export type ParseStatus = "ok" | "parse-conflict";
+
 export function isPlainObject(v: unknown): v is Json {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }

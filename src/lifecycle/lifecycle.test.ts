@@ -317,3 +317,57 @@ test("a crash after ledger-open leaves the prior entries on disk for resume", ()
   assert.equal(readState(statePath).state.installs[0]!.commitPoint, true);
   rmSync(dir, { recursive: true, force: true });
 });
+
+// --- item 1: parse-failure = conflict at the lifecycle level (hardening pass, commit B) ---
+
+test("PR1 repro: a trailing comma no longer wipes the user's settings; it conflicts", () => {
+  const { dir, statePath } = tmp();
+  const malformed =
+    '{\n  "permissions": { "allow": ["Bash(git *)"] },\n  "hooks": { "PreToolUse": ["some-hook"] },\n}';
+  writeFileSync(join(dir, ".mcp.json"), malformed, "utf8");
+  const r = install(payload(dir), DATE, statePath);
+  assert.ok(r.conflicts.includes(join(dir, ".mcp.json")), "parse failure is a conflict");
+  assert.equal(
+    readFileSync(join(dir, ".mcp.json"), "utf8"),
+    malformed,
+    "user file byte-identical (the old path wiped it to just our keys)",
+  );
+  const rec = readState(statePath).state.installs[0]!;
+  const entry = rec.artifacts.find((a) => a.path.endsWith(".mcp.json"))!;
+  assert.equal(entry.standingConflict, "install", "first-install conflict entry, flagged");
+  assert.equal(entry.writtenAndVerified, false, "never written");
+  assert.deepEqual(entry.region.keyPaths, [], "owns nothing");
+  assert.equal(entry.region.recordedJson, undefined, "no recordedJson synthesized for an unapplied merge");
+  assert.equal(rec.commitPoint, true, "the run still commits; the conflict is standing, not fatal");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("update over a file the user broke carries the prior entry forward intact", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  const before = readState(statePath).state.installs[0]!;
+  const priorEntry = before.artifacts.find((a) => a.path.endsWith(".mcp.json"))!;
+  writeFileSync(join(dir, ".mcp.json"), '{"mcpServers": {,}', "utf8"); // user breaks it
+  const r = install(payload(dir), DATE, statePath);
+  assert.equal(r.conflicts.length, 1);
+  const entry = readState(statePath)
+    .state.installs[0]!.artifacts.find((a) => a.path.endsWith(".mcp.json"))!;
+  assert.equal(entry.standingConflict, "install");
+  assert.deepEqual(entry.region.keyPaths, priorEntry.region.keyPaths, "prior ownership carried");
+  assert.deepEqual(entry.region.recordedJson, priorEntry.region.recordedJson, "recorded values carried");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("uninstall over a broken file retains the flagged entry instead of forgetting it", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  writeFileSync(join(dir, ".mcp.json"), '{"mcpServers": {,}', "utf8");
+  const r = uninstall(dir, "claude", {}, statePath);
+  assert.ok(r.conflicts.includes(join(dir, ".mcp.json")));
+  const st = readState(statePath).state;
+  assert.equal(st.installs.length, 1, "record retained");
+  const entry = st.installs[0]!.artifacts.find((a) => a.path.endsWith(".mcp.json"))!;
+  assert.equal(entry.standingConflict, "uninstall", "uninstall-direction flag");
+  assert.ok(entry.region.keyPaths!.length > 0, "ownership data retained for the repaired retry");
+  rmSync(dir, { recursive: true, force: true });
+});

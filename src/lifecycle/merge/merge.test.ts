@@ -42,16 +42,47 @@ test("toml merge adds our [mcp_servers.x] without clobbering theirs", () => {
 test("toml remove drops our keys, keeps theirs", () => {
   const existing =
     '[mcp_servers.mine]\ncommand = "x"\n\n[mcp_servers.recall]\ncommand = "recall"\n';
-  const o = parseToml(removeTomlKeys(existing, ["mcp_servers.recall"])) as CodexToml;
+  const o = parseToml(removeTomlKeys(existing, ["mcp_servers.recall"]).merged) as CodexToml;
   assert.ok(o.mcp_servers!.mine);
   assert.ok(!o.mcp_servers!.recall);
 });
 
 test("json remove prunes now-empty parents", () => {
   const o = JSON.parse(
-    removeJsonKeys('{"mcpServers":{"recall":{"command":"recall"}}}', ["mcpServers.recall"]),
+    removeJsonKeys('{"mcpServers":{"recall":{"command":"recall"}}}', ["mcpServers.recall"]).merged,
   ) as McpJson;
   assert.ok(!o.mcpServers, "empty mcpServers pruned");
+});
+
+// --- item 1: parse-failure = conflict, never an empty base (hardening pass, commit B) ---
+
+test("unparseable non-empty json is a parse-conflict, content byte-identical", () => {
+  const existing = '{\n  "permissions": { "allow": ["Bash(git *)"] },\n  "hooks": { "PreToolUse": ["some-hook"] },\n}';
+  const r = mergeJsonAddOnly(existing, { mcpServers: { recall: { command: "recall-mcp" } } });
+  assert.equal(r.status, "parse-conflict");
+  assert.equal(r.merged, existing, "user content preserved byte-for-byte");
+  assert.equal(r.addedKeys.length, 0, "nothing merged");
+  const rm = removeJsonKeys(existing, ["mcpServers.recall"]);
+  assert.equal(rm.status, "parse-conflict");
+  assert.equal(rm.merged, existing, "removal also refuses to touch it");
+});
+
+test("unparseable non-empty toml is a parse-conflict, content byte-identical", () => {
+  const existing = '[mcp_servers.mine\ncommand = "x"\n'; // unterminated table header
+  const r = mergeTomlAddOnly(existing, { mcp_servers: { recall: { command: "recall-mcp" } } });
+  assert.equal(r.status, "parse-conflict");
+  assert.equal(r.merged, existing, "user content preserved byte-for-byte");
+  const rm = removeTomlKeys(existing, ["mcp_servers.mine"]);
+  assert.equal(rm.status, "parse-conflict");
+  assert.equal(rm.merged, existing);
+});
+
+test("an empty file is still a normal empty base, not a conflict", () => {
+  const r = mergeJsonAddOnly("", { a: 1 });
+  assert.equal(r.status, "ok");
+  assert.ok(JSON.parse(r.merged).a === 1);
+  const t = mergeTomlAddOnly("   \n", { a: "b" });
+  assert.equal(t.status, "ok");
 });
 
 test("recorded values let the merge repair an owned key the user never touched", () => {

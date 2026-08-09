@@ -176,6 +176,31 @@ export function install(
       const priorArt = prior?.artifacts.find((x) => x.path === pa.path);
       const merge = pa.format === "json" ? mergeJsonWithRecord : mergeTomlWithRecord;
       const r = merge(existing, pa.json ?? {}, priorArt?.region.recordedJson);
+      if (r.status === "parse-conflict") {
+        // The user's file is non-empty and unparseable (a trailing comma is
+        // enough). Old behavior treated it as an empty base and WIPED it; now
+        // it is a conflict: file untouched, outcome recorded, run continues.
+        conflicts.push(pa.path);
+        notes.push(`conflict: ${pa.path} (existing content could not be parsed; left untouched)`);
+        const seeded = rec.artifacts.find((x) => x.path === pa.path);
+        if (seeded) {
+          seeded.standingConflict = "install";
+        } else {
+          const intended = hashCanonical(JSON.stringify(pa.json ?? {}));
+          upsertArtifact(rec, {
+            path: pa.path,
+            format: pa.format,
+            sha256: intended, // the intended payload content; never written
+            region: { format: pa.format, keyPaths: [], hash: intended },
+            writtenAndVerified: false,
+            created: false,
+            standingConflict: "install",
+          });
+        }
+        upsertInstall(state, rec);
+        writeState(state, statePath);
+        continue;
+      }
       merged = r.merged;
       collisions.push(...r.collisions);
       region = {
@@ -320,10 +345,18 @@ export function uninstall(
         continue;
       }
       finish(r.merged, "region");
-    } else if (a.format === "json") {
-      finish(removeJsonKeys(existing, a.region.keyPaths ?? []), "keys");
-    } else if (a.format === "toml") {
-      finish(removeTomlKeys(existing, a.region.keyPaths ?? []), "keys");
+    } else if (a.format === "json" || a.format === "toml") {
+      const rm =
+        a.format === "json"
+          ? removeJsonKeys(existing, a.region.keyPaths ?? [])
+          : removeTomlKeys(existing, a.region.keyPaths ?? []);
+      if (rm.status === "parse-conflict") {
+        conflicts.push(a.path);
+        notes.push(`conflict: ${a.path} (existing content could not be parsed; left untouched)`);
+        retained.push({ ...a, region: { ...a.region }, standingConflict: "uninstall" });
+        continue;
+      }
+      finish(rm.merged, "keys");
     }
   }
 
