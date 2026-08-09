@@ -55,8 +55,8 @@ test("hook degradation: other harnesses degrade to an AGENTS.md banner", () => {
   assert.ok(e.banner && e.banner.length > 0);
 });
 
-test("every hook shape is docs-level until a real harness restart proves firing", () => {
-  assert.equal(emitHook("claude").confidence, "docs-level");
+test("hook confidence: claude runtime-verified (marker-proof 2026-08-08); others docs-level", () => {
+  assert.equal(emitHook("claude").confidence, "runtime-verified");
   assert.equal(emitHook("codex").confidence, "docs-level");
   assert.equal(emitHook("gemini").confidence, "docs-level");
   assert.equal(

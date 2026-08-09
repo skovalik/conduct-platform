@@ -39,12 +39,15 @@ export interface HookEmit {
 // a different mechanism. The old path meant the SessionStart reminder was
 // written to a file the harness never opened and silently never fired, while
 // carrying a runtime-verified stamp that had only verified the file write.
-// docs-level until a real Claude Code session restart proves firing.
+// runtime-verified 2026-08-08: a SessionStart hook at THIS path and shape
+// (matcher + command) fired in a real claude -p session on the home machine
+// (marker-file proof). The launcher itself self-silences on an initialized
+// install by design, so the proof used a marker command at the same path.
 function claudeHook(command: string): HookEmit {
   return {
     harness: "claude",
     supportsHooks: true,
-    confidence: "docs-level",
+    confidence: "runtime-verified",
     configPath: ".claude/settings.json",
     config: {
       hooks: {
