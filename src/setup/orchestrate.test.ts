@@ -11,6 +11,8 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runSetup, runVerb } from "./orchestrate.ts";
+import { readState, writeState } from "../lifecycle/install-state.ts";
+import { statSync } from "node:fs";
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const FAIL_RUNNER = "cp-no-such-runner-xyz"; // forces the owned fallback (deterministic, offline)
@@ -345,5 +347,83 @@ test("hook: a clean uninstall removes both the entry and the launcher", () => {
   runVerb("install", base);
   runVerb("uninstall", base);
   assert.ok(!existsSync(join(dest, ".conduct-platform", "hooks")), "launcher removed with its entry");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+// --- item 8: the resume fast path (hardening pass, commit H) ---
+
+test("resume on a complete install short-circuits: nothing re-staged, doctor handoff named", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS,
+    tiers: ["core" as const], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  runVerb("install", base);
+  const agents = join(dest, "AGENTS.md");
+  const before = readFileSync(agents, "utf8");
+  const mtimeBefore = statSync(agents).mtimeMs;
+  const r = runVerb("resume", base);
+  assert.ok(r.notes.some((n) => /already complete; run doctor/.test(n)), "doctor handoff");
+  assert.ok(r.op?.record, "the record rides the report");
+  assert.equal(readFileSync(agents, "utf8"), before, "artifact content untouched");
+  assert.equal(statSync(agents).mtimeMs, mtimeBefore, "artifact never rewritten (no re-stage, no re-merge)");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("resume completes a crashed install through the full pipeline", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS,
+    tiers: ["core" as const], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  runVerb("install", base);
+  // A legitimate interrupted write: flip the commit point through the state
+  // module so the fingerprint stays valid (hand-editing is the corrupt case).
+  const loaded = readState(statePath);
+  loaded.state.installs[0]!.commitPoint = false;
+  writeState(loaded.state, statePath);
+  const r = runVerb("resume", base);
+  assert.ok(r.op?.record?.commitPoint, "resume completed the crashed install");
+  assert.ok(!r.notes.some((n) => /already complete/.test(n)), "the crashed case runs the pipeline");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("resume with a standing uninstall conflict refuses to reinstall; points at uninstall", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS,
+    tiers: ["core" as const], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  runVerb("install", base);
+  // The claude fallback emits the AGENTS floor; edit inside OUR region so the
+  // uninstall leaves-and-flags that artifact (uninstall direction).
+  const agents = join(dest, "AGENTS.md");
+  writeFileSync(
+    agents,
+    readFileSync(agents, "utf8").replace("Plan before code", "Plan before code MY EDIT"),
+    "utf8",
+  );
+  const un = runVerb("uninstall", base);
+  assert.ok(un.op!.conflicts.length > 0, "uninstall left a standing conflict");
+  const memoryGone = !existsSync(join(dest, "memory", "MEMORY.md"));
+  const agentsAfterUninstall = readFileSync(agents, "utf8");
+  const r = runVerb("resume", base);
+  assert.ok(
+    r.notes.some((n) => /conflicted uninstall stands.*re-run uninstall/.test(n)),
+    "resume names the pending operation instead of re-running the pipeline: " +
+      JSON.stringify(r.notes),
+  );
+  assert.equal(
+    !existsSync(join(dest, "memory", "MEMORY.md")),
+    memoryGone,
+    "resume did NOT reinstall what the uninstall removed",
+  );
+  assert.equal(readFileSync(agents, "utf8"), agentsAfterUninstall, "the conflicted file untouched");
   rmSync(dest, { recursive: true, force: true });
 });

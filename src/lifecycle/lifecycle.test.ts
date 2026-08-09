@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { install, uninstall, resume, type Payload } from "./lifecycle.ts";
+import { install, uninstall, type Payload } from "./lifecycle.ts";
 import { readState, writeState, SCHEMA_VERSION } from "./install-state.ts";
 
 const DATE = "2026-06-16";
@@ -129,7 +129,7 @@ test("a user edit inside our region is detected as a conflict on update", () => 
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("resume completes after a simulated crash (commitPoint false)", () => {
+test("a re-run install completes a simulated crash (the path resume routes through)", () => {
   const { dir, statePath } = tmp();
   install(payload(dir), DATE, statePath);
   // Through readState/writeState so the fingerprint stays valid: this fixture
@@ -138,7 +138,7 @@ test("resume completes after a simulated crash (commitPoint false)", () => {
   const crash = readState(statePath);
   crash.state.installs[0]!.commitPoint = false; // pretend the commit-point write never happened
   writeState(crash.state, statePath);
-  resume(payload(dir), DATE, statePath);
+  install(payload(dir), DATE, statePath);
   assert.equal(
     readState(statePath).state.installs[0]!.commitPoint,
     true,
@@ -315,7 +315,7 @@ test("a crash after ledger-open leaves the prior entries on disk for resume", ()
   const onDisk = readState(statePath).state.installs[0]!;
   assert.equal(onDisk.artifacts.length, 2, "prior entries survive the open write");
   assert.ok(onDisk.artifacts.every((a) => a.region.hash), "ownership data intact");
-  const r = resume(payload(dir), DATE, statePath);
+  const r = install(payload(dir), DATE, statePath);
   assert.equal(r.conflicts.length, 0, "resume completes the interrupted update");
   assert.equal(readState(statePath).state.installs[0]!.commitPoint, true);
   rmSync(dir, { recursive: true, force: true });
@@ -488,7 +488,7 @@ test("every lifecycle verb refuses a corrupt state and writes nothing", () => {
   for (const run of [
     () => install(payload(dir), DATE, statePath),
     () => uninstall(dir, "claude", {}, statePath),
-    () => resume(payload(dir), DATE, statePath),
+    () => install(payload(dir), DATE, statePath), // resume routes through install; its verb-level guard is orchestrate-tested
   ]) {
     const r = run();
     assert.ok(r.refused, "refused: " + JSON.stringify(r.notes));

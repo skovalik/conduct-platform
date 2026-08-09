@@ -383,8 +383,58 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
   switch (verb) {
     case "install":
     case "update":
-    case "resume":
       return { ...runSetup(input), verb };
+    case "resume": {
+      // The real fast path: a resume against an already-complete install must
+      // touch NOTHING. Re-running the pipeline was mostly waste, but its gate
+      // could fail transiently (an MCP handshake on a bad day) and the failure
+      // path would roll back a healthy install. Corrupt-aware (a mismatched
+      // state can still parse with a stale commitPoint) and conflict-aware
+      // (standing conflicts mean the install is NOT complete).
+      const pre = readState(input.statePath);
+      if (pre.corrupt) return refuse("resume", corruptStateMessage(input.statePath));
+      const rec = findInstall(pre.state, input.root, input.harness);
+      if (rec && rec.commitPoint) {
+        const uninstallPending = rec.artifacts.filter((a) => a.standingConflict === "uninstall");
+        if (uninstallPending.length > 0) {
+          // Re-running the pipeline here would REINSTALL what a conflicted
+          // uninstall already removed; the pending operation is an uninstall.
+          return {
+            verb,
+            op: {
+              record: rec,
+              conflicts: uninstallPending.map((a) => a.path),
+              collisions: [],
+              notes: [
+                "a conflicted uninstall stands; repair the listed file(s), then re-run uninstall (resume will not reinstall them)",
+              ],
+            },
+            offers: [],
+            usedFallback: false,
+            onboarding: onboarding(),
+            notes: [
+              "a conflicted uninstall stands; repair the listed file(s), then re-run uninstall (resume will not reinstall them)",
+            ],
+            errors: [],
+          };
+        }
+        const installPending = rec.artifacts.some((a) => a.standingConflict === "install");
+        if (!installPending) {
+          return {
+            verb,
+            op: { record: rec, conflicts: [], collisions: [], notes: [] },
+            offers: [],
+            usedFallback: false,
+            onboarding: onboarding(),
+            notes: ["already complete; run doctor to re-verify"],
+            errors: [],
+          };
+        }
+        // Install-direction standing conflicts: the repaired files need their
+        // content, so fall through to the full pipeline.
+      }
+      return { ...runSetup(input), verb };
+    }
     case "doctor":
       return runDoctor(input);
     case "uninstall":

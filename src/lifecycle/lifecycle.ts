@@ -453,33 +453,7 @@ export function uninstall(
   return { conflicts, collisions, notes };
 }
 
-// Resume a crashed install (commitPoint === false). Re-running install is
-// idempotent for already-written regions (recordedText drives an unchanged
-// no-op), so it completes the remaining artifacts and flips the commit point.
-export function resume(
-  payload: Payload,
-  committedAt: string,
-  statePath?: string,
-): OpResult {
-  const { state, corrupt } = readState(statePath);
-  if (corrupt) {
-    // A fingerprint-mismatched state can still PARSE with a stale
-    // commitPoint: true; trusting it would answer "already complete" over an
-    // unvalidatable record. Refuse before the fast check.
-    return { conflicts: [], collisions: [], notes: [], refused: corruptStateMessage(statePath) };
-  }
-  const rec = findInstall(state, payload.root, payload.harness);
-  if (rec && rec.commitPoint) {
-    return { record: rec, conflicts: [], collisions: [], notes: ["already complete"] };
-  }
-  return install(payload, committedAt, statePath);
-}
-
-// Roll back a partial (or any) install: remove our content and drop the record.
-export function rollback(
-  root: string,
-  harness: string,
-  statePath?: string,
-): OpResult {
-  return uninstall(root, harness, {}, statePath);
-}
+// resume and rollback live at the ORCHESTRATE level (runVerb): resume's fast
+// path must decide before staging (which only the orchestrator can skip), and
+// rollback is uninstall. The lifecycle wrappers that used to sit here were
+// unreachable from the CLI and their tested behavior diverged from what ran.
