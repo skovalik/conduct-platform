@@ -184,6 +184,38 @@ test("a corrupt install state refuses every verb through errors, before any writ
   rmSync(dest, { recursive: true, force: true });
 });
 
+test("resume refuses a corrupt install state and writes nothing", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest,
+    scope: "project" as const,
+    harness: "claude",
+    tokenMap: TOKENS,
+    tiers: ["core" as const],
+    acceptedTools: [],
+    committedAt: "2026-06-16",
+    packageRoot: REPO,
+    statePath,
+    emitRunner: FAIL_RUNNER,
+    verifyMcp: false,
+  };
+  runSetup(base);
+  const tampered = readFileSync(statePath, "utf8").replace(
+    /"selfFingerprint": "[0-9a-f]+"/,
+    '"selfFingerprint": "deadbeef"',
+  );
+  writeFileSync(statePath, tampered, "utf8");
+  const before = readFileSync(join(dest, "AGENTS.md"), "utf8");
+
+  const r = runVerb("resume", base);
+  assert.ok(r.errors.length > 0, "resume refuses: " + JSON.stringify(r.errors));
+  assert.equal(r.op, undefined, "no lifecycle write started");
+  assert.equal(readFileSync(join(dest, "AGENTS.md"), "utf8"), before, "resume touched nothing");
+  assert.equal(readFileSync(statePath, "utf8"), tampered, "state file untouched by the refusal");
+  rmSync(dest, { recursive: true, force: true });
+});
+
 test("a standing-conflict artifact is excluded from the gate scan (exit-3 never becomes a rollback)", () => {
   const dest = destDir();
   const statePath = join(dest, "_state.json");
@@ -285,6 +317,42 @@ test("runVerb uninstall writes a real backup; same-day operations get distinct d
   const dirs = readdirSync(backupsRoot);
   assert.ok(dirs.length >= 2, "second same-day operation got its own dir: " + JSON.stringify(dirs));
   assert.ok(dirs.some((d) => /-2$/.test(d)), "refuse-reuse suffix applied");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("a failed verification gate rolls back through a real backup, not a bare {}", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const incompleteTokens = { ...TOKENS };
+  delete (incompleteTokens as Record<string, string | undefined>).USER_NAME; // leaves {{USER_NAME}} unfilled: fails the no-leftover-tokens check
+  const report = runSetup({
+    root: dest,
+    scope: "project",
+    harness: "claude",
+    tokenMap: incompleteTokens,
+    tiers: ["core"],
+    acceptedTools: [],
+    committedAt: "2026-06-16",
+    packageRoot: REPO,
+    statePath,
+    emitRunner: FAIL_RUNNER,
+    verifyMcp: false,
+  });
+  assert.equal(
+    report.verify?.allPass,
+    false,
+    "gate fails on the unfilled token: " + JSON.stringify(report.verify?.checks),
+  );
+  assert.ok(
+    report.notes.some((n) => /verification gate failed; rolled back/.test(n)),
+    "rollback ran",
+  );
+  assert.ok(
+    report.notes.some((n) => /backup: \d+ file\(s\) saved to/.test(n)),
+    "the gate-failure call site passes a backupDir too: " + JSON.stringify(report.notes),
+  );
+  const backupsRoot = join(dest, "backups");
+  assert.ok(existsSync(backupsRoot), "backups land beside the ledger on a gate-failure rollback too");
   rmSync(dest, { recursive: true, force: true });
 });
 
