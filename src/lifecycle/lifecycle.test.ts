@@ -203,6 +203,18 @@ test("created-file deletion survives an update in between (created carries forwa
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("uninstall never deletes a file when `created` is absent (record predates the field)", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  const { state } = readState(statePath);
+  for (const a of state.installs[0]!.artifacts) delete a.created; // age the record
+  writeState(state, statePath);
+  uninstall(dir, "claude", {}, statePath);
+  assert.ok(existsSync(join(dir, "CLAUDE.md")), "markdown file kept as an empty husk, not deleted");
+  assert.ok(existsSync(join(dir, ".mcp.json")), "json file kept as an empty husk, not deleted");
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("update repairs a shipped-wrong owned json value the user never touched", () => {
   const { dir, statePath } = tmp();
   install(payload(dir), DATE, statePath); // ships command "recall"
@@ -457,6 +469,42 @@ test("uninstall leaves a diverged owned value in place, flagged; repaired retry 
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("uninstall leaves a diverged owned TOML value in place, flagged; repaired retry finishes", () => {
+  const { dir, statePath } = tmp();
+  const p: Payload = {
+    harness: "codex",
+    scope: "project",
+    root: dir,
+    formatVersion: "0.0.0",
+    tokenMap: { USER_NAME: "Example" },
+    artifacts: [
+      {
+        path: join(dir, "config.toml"),
+        format: "toml",
+        json: { mcp_servers: { recall: { command: "recall", args: [] } } },
+        jsonKeyPaths: ["mcp_servers.recall"],
+      },
+    ],
+  };
+  install(p, DATE, statePath);
+  const pristine = readFileSync(join(dir, "config.toml"), "utf8");
+  const edited = pristine.replace('command = "recall"', 'command = "users-replacement"');
+  writeFileSync(join(dir, "config.toml"), edited, "utf8");
+  const u1 = uninstall(dir, "codex", {}, statePath);
+  assert.ok(u1.conflicts.includes(join(dir, "config.toml")), "divergence is a conflict");
+  assert.ok(
+    readFileSync(join(dir, "config.toml"), "utf8").includes("users-replacement"),
+    "diverged value left in place",
+  );
+  const st = readState(statePath).state;
+  assert.equal(st.installs[0]!.artifacts[0]!.standingConflict, "uninstall");
+  writeFileSync(join(dir, "config.toml"), pristine, "utf8"); // repair: restore what we wrote
+  const u2 = uninstall(dir, "codex", {}, statePath);
+  assert.equal(u2.conflicts.length, 0, "repaired value removes cleanly");
+  assert.equal(readState(statePath).state.installs.length, 0);
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("a legacy record without recorded values refuses attribution; update-then-uninstall repairs", () => {
   const { dir, statePath } = tmp();
   install(payload(dir), DATE, statePath);
@@ -488,7 +536,7 @@ test("every lifecycle verb refuses a corrupt state and writes nothing", () => {
   for (const run of [
     () => install(payload(dir), DATE, statePath),
     () => uninstall(dir, "claude", {}, statePath),
-    () => install(payload(dir), DATE, statePath), // resume routes through install; its verb-level guard is orchestrate-tested
+    () => install(payload(dir), DATE, statePath), // resume routes through install; see "resume refuses a corrupt install state" in orchestrate.test.ts
   ]) {
     const r = run();
     assert.ok(r.refused, "refused: " + JSON.stringify(r.notes));
