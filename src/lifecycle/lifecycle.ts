@@ -322,6 +322,8 @@ export function uninstall(
   // uninstall-direction standingConflict), so a repaired retry can finish and
   // no owned key is ever stranded untracked. Resolved entries drop here.
   const retained: Artifact[] = [];
+  let backedUp = 0;
+  let backupFailed = false;
   for (const a of rec.artifacts) {
     if (preserve.has(a.path)) {
       notes.push(`preserved (never delete): ${a.path}`);
@@ -333,11 +335,21 @@ export function uninstall(
       continue;
     }
     if (opts.backupDir) {
-      if (!existsSync(opts.backupDir)) mkdirSync(opts.backupDir, { recursive: true });
+      // Keyed by the path RELATIVE to the install root, so same-named files in
+      // different subdirectories (memory/sessions/x.md, memory/wiki/x.md) never
+      // overwrite each other's backup. Lazy: the dir exists only once a file is
+      // actually backed up, so a no-op uninstall leaves nothing behind.
       try {
-        copyFileSync(a.path, join(opts.backupDir, basename(a.path)));
+        const rel = relative(root, a.path);
+        const dest =
+          rel.startsWith("..") || isAbsolute(rel)
+            ? join(opts.backupDir, "_outside-root", basename(a.path))
+            : join(opts.backupDir, rel);
+        mkdirSync(dirname(dest), { recursive: true });
+        copyFileSync(a.path, dest);
+        backedUp++;
       } catch {
-        // best-effort backup
+        backupFailed = true; // best-effort: never blocks removal
       }
     }
     // Removal leaves either the user's remaining content, or (for a file our
@@ -410,6 +422,21 @@ export function uninstall(
       }
       finish(rm.merged, "keys");
     }
+  }
+
+  if (opts.backupDir && backedUp > 0) {
+    // Restore command passes both paths as argv after --, never spliced into
+    // the code string (backslashes in Windows paths survive intact). The
+    // launcher warning matters once the hook config lives in settings.json: a
+    // restored file may reference a launcher this uninstall removed.
+    const restore = `node -e "require('node:fs').cpSync(process.argv[1], process.argv[2], {recursive:true})" -- "${opts.backupDir}" "${root}"`;
+    notes.push(`backup: ${backedUp} file(s) saved to ${opts.backupDir}; restore with: ${restore}`);
+    notes.push(
+      "restore caution: a restored settings file may reference the hook launcher this uninstall removed; re-run install afterward if the hook should live again",
+    );
+  }
+  if (opts.backupDir && backupFailed) {
+    notes.push(`backup: one or more files could not be backed up (best-effort; removal proceeded)`);
   }
 
   if (retained.length > 0) {

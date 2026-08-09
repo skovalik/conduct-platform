@@ -46,7 +46,7 @@ import {
   type PayloadArtifact,
   type OpResult,
 } from "../lifecycle/lifecycle.ts";
-import { readState, findInstall, corruptStateMessage } from "../lifecycle/install-state.ts";
+import { readState, findInstall, corruptStateMessage, stateDir } from "../lifecycle/install-state.ts";
 import { verifyInstall, type VerifyResult } from "../verify/gate.ts";
 import { discoverabilitySheet } from "../onboarding/discoverability.ts";
 import { renderGuidedRun } from "../onboarding/guided-run.ts";
@@ -106,6 +106,32 @@ function refuse(verb: SetupVerb, message: string): SetupReport {
 
 
 const SEEDED = new Set(["CONTINUE_HERE"]); // seeded, not filled at install
+
+// Per-operation unique backup dir, beside the install-state ledger.
+// committedAt is a confirmed DATE, never a timestamp (the never-invent-a-date
+// rule), so same-day operations WOULD collide: gate-failure rollback, a retry,
+// then an uninstall would overwrite and cross-contaminate one another's
+// backups, and a restore would copy the union of dead generations. The
+// refuse-reuse suffix keeps each operation's backup separate.
+function backupDirFor(
+  root: string,
+  harness: string,
+  committedAt: string,
+  statePath?: string,
+): string {
+  const backupsRoot = statePath ? join(dirname(statePath), "backups") : join(stateDir(), "backups");
+  const safeRoot =
+    root
+      .replace(/[^A-Za-z0-9-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(-60) || "root";
+  const base = join(backupsRoot, `${committedAt}_${safeRoot}_${harness}`);
+  let candidate = base;
+  for (let i = 2; existsSync(candidate) && readdirSync(candidate).length > 0; i++) {
+    candidate = `${base}-${i}`;
+  }
+  return candidate;
+}
 
 function listText(dir: string, acc: string[] = []): string[] {
   if (!existsSync(dir)) return acc;
@@ -270,7 +296,12 @@ export function runSetup(input: SetupInput): SetupReport {
       op.record?.artifacts.filter((a) => !a.standingConflict).map((a) => a.path) ?? [];
     const verify = verifyInstall(dest, { files: installedPaths, mcpHandshake: input.verifyMcp !== false });
     if (!verify.allPass) {
-      const rb = lifecycleUninstall(dest, input.harness, {}, input.statePath);
+      const rb = lifecycleUninstall(
+        dest,
+        input.harness,
+        { backupDir: backupDirFor(dest, input.harness, input.committedAt, input.statePath) },
+        input.statePath,
+      );
       notes.push("verification gate failed; rolled back the install (nothing verified left behind).");
       notes.push(...rb.notes);
     }
@@ -340,7 +371,12 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
       // removal below: a refused uninstall must truly write nothing.
       const pre = readState(input.statePath);
       if (pre.corrupt) return refuse(verb, corruptStateMessage(input.statePath));
-      const op = lifecycleUninstall(input.root, input.harness, {}, input.statePath);
+      const op = lifecycleUninstall(
+        input.root,
+        input.harness,
+        { backupDir: backupDirFor(input.root, input.harness, input.committedAt, input.statePath) },
+        input.statePath,
+      );
       // Remove the conduct-owned hook launcher (copied directly, not a lifecycle
       // artifact). Best-effort; absent is fine.
       try {

@@ -502,3 +502,61 @@ test("every lifecycle verb refuses a corrupt state and writes nothing", () => {
   assert.ok(/could not be validated/.test(r2.refused!), "recovery note present");
   rmSync(dir, { recursive: true, force: true });
 });
+
+// --- item 5: backup wiring (hardening pass, commit E) ---
+
+test("backups are keyed by relative path; same-named files in different subdirs both survive", () => {
+  const { dir, statePath } = tmp();
+  const backupDir = join(dir, "_backups");
+  const p: Payload = {
+    ...payload(dir),
+    artifacts: [
+      { path: join(dir, "memory", "sessions", "x.md"), format: "markdown", markdownRegion: "# session x" },
+      { path: join(dir, "memory", "wiki", "x.md"), format: "markdown", markdownRegion: "# wiki x" },
+    ],
+  };
+  install(p, DATE, statePath);
+  const r = uninstall(dir, "claude", { backupDir }, statePath);
+  assert.equal(
+    readFileSync(join(backupDir, "memory", "sessions", "x.md"), "utf8").includes("session x"),
+    true,
+    "first same-named file backed up under its own path",
+  );
+  assert.equal(
+    readFileSync(join(backupDir, "memory", "wiki", "x.md"), "utf8").includes("wiki x"),
+    true,
+    "second same-named file did not overwrite it (the basename collision is dead)",
+  );
+  assert.ok(r.notes.some((n) => /restore with:.*cpSync.*--/.test(n)), "argv-passing restore command in notes");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a no-op uninstall creates no backup dir; a broken backup path never blocks removal", () => {
+  const { dir, statePath } = tmp();
+  const backupDir = join(dir, "_backups");
+  const r0 = uninstall(dir, "claude", { backupDir }, statePath);
+  assert.ok(r0.notes.some((n) => /nothing to uninstall/.test(n)));
+  assert.ok(!existsSync(backupDir), "no stray backup dir on a no-op");
+  install(payload(dir), DATE, statePath);
+  const fileAsDir = join(dir, "_backups2");
+  writeFileSync(fileAsDir, "i am a file, not a dir", "utf8"); // mkdir under it will fail
+  const r = uninstall(dir, "claude", { backupDir: fileAsDir }, statePath);
+  assert.ok(!existsSync(join(dir, "CLAUDE.md")), "removal proceeded despite backup failure");
+  assert.ok(r.notes.some((n) => /could not be backed up.*best-effort/.test(n)), "failure named");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("backup content round-trips byte-identical through the restore copy", () => {
+  const { dir, statePath } = tmp();
+  const backupDir = join(dir, "_backups");
+  writeFileSync(join(dir, "CLAUDE.md"), "# Mine\n\nKeep me.\n", "utf8");
+  install(payload(dir), DATE, statePath);
+  const preUninstall = readFileSync(join(dir, "CLAUDE.md"), "utf8");
+  uninstall(dir, "claude", { backupDir }, statePath);
+  assert.equal(
+    readFileSync(join(backupDir, "CLAUDE.md"), "utf8"),
+    preUninstall,
+    "backup is byte-identical to the pre-uninstall file",
+  );
+  rmSync(dir, { recursive: true, force: true });
+});

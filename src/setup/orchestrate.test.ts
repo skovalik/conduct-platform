@@ -6,7 +6,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -250,5 +250,38 @@ test("doctor refuses a corrupt state instead of reporting no-install-record", ()
     !r.notes.some((n) => /no install record/.test(n)),
     "no false no-install-record report over the empty fallback state",
   );
+  rmSync(dest, { recursive: true, force: true });
+});
+
+// --- item 5: backup wiring at the verb level (hardening pass, commit E) ---
+
+test("runVerb uninstall writes a real backup; same-day operations get distinct dirs", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest,
+    scope: "project" as const,
+    harness: "claude",
+    tokenMap: TOKENS,
+    tiers: ["core" as const],
+    committedAt: "2026-06-16",
+    packageRoot: REPO,
+    statePath,
+    emitRunner: FAIL_RUNNER,
+    verifyMcp: false,
+  };
+  runVerb("install", base);
+  const u1 = runVerb("uninstall", base);
+  assert.ok(
+    u1.notes.some((n) => /backup: \d+ file\(s\) saved to/.test(n)),
+    "the call site passes a backupDir (the original bug: both passed {})",
+  );
+  const backupsRoot = join(dest, "backups");
+  assert.ok(existsSync(backupsRoot), "backups land beside the ledger");
+  runVerb("install", base);
+  runVerb("uninstall", base);
+  const dirs = readdirSync(backupsRoot);
+  assert.ok(dirs.length >= 2, "second same-day operation got its own dir: " + JSON.stringify(dirs));
+  assert.ok(dirs.some((d) => /-2$/.test(d)), "refuse-reuse suffix applied");
   rmSync(dest, { recursive: true, force: true });
 });
