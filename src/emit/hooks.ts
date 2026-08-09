@@ -6,9 +6,8 @@
 // conduct's self-silencing hook); that gating lives in the emitted script. The
 // orchestrator installs the launcher and passes its command in here.
 //
-// Honesty: only the Claude Code shape is runtime-verifiable on this machine. The
-// Codex and Gemini hook shapes are docs-level until the first user runs them
-// (plan section 5 matrix); they are marked accordingly in the confidence stamp.
+// Honesty: none of these hook shapes has been confirmed by a real harness
+// restart, so all three are marked docs-level in the confidence stamp below.
 
 export const HOOK_CAPABLE_HARNESSES = new Set(["claude", "codex", "gemini"]);
 
@@ -40,7 +39,7 @@ function claudeHook(command: string): HookEmit {
   return {
     harness: "claude",
     supportsHooks: true,
-    confidence: "runtime-verified",
+    confidence: "docs-level",
     configPath: ".claude/settings.json",
     config: {
       hooks: {
