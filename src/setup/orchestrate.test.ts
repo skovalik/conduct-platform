@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { runSetup, runVerb } from "./orchestrate.ts";
 import { readState, writeState } from "../lifecycle/install-state.ts";
 import { statSync } from "node:fs";
+import { exitCodeFor } from "../cli-exit-code.ts";
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const FAIL_RUNNER = "cp-no-such-runner-xyz"; // forces the owned fallback (deterministic, offline)
@@ -251,6 +252,59 @@ test("a standing-conflict artifact is excluded from the gate scan (exit-3 never 
     r.verify!.allPass,
     "gate passes by excluding the flagged file: " + JSON.stringify(r.verify!.checks),
   );
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("doctor on an install with a standing conflict exits 3", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest,
+    scope: "project" as const,
+    harness: "claude",
+    tokenMap: TOKENS,
+    tiers: ["core" as const],
+    acceptedTools: [],
+    committedAt: "2026-06-16",
+    packageRoot: REPO,
+    statePath,
+    emitRunner: FAIL_RUNNER,
+    verifyMcp: false,
+  };
+  runSetup(base);
+  const agents = join(dest, "AGENTS.md");
+  writeFileSync(
+    agents,
+    readFileSync(agents, "utf8").replace("Plan before code", "Plan before ${INJECTED} code (my edit)"),
+    "utf8",
+  );
+  runSetup(base); // flags the entry with a standing conflict
+  const doc = runVerb("doctor", base);
+  assert.ok(doc.op?.conflicts.includes(agents), "doctor's op.conflicts names the file");
+  assert.equal(exitCodeFor(doc), 3, "the standing conflict reaches the exit code");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("doctor on a clean install exits 0", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest,
+    scope: "project" as const,
+    harness: "claude",
+    tokenMap: TOKENS,
+    tiers: ["core" as const],
+    acceptedTools: [],
+    committedAt: "2026-06-16",
+    packageRoot: REPO,
+    statePath,
+    emitRunner: FAIL_RUNNER,
+    verifyMcp: false,
+  };
+  runSetup(base);
+  const doc = runVerb("doctor", base);
+  assert.equal(doc.op?.conflicts.length, 0, "no standing conflicts");
+  assert.equal(exitCodeFor(doc), 0);
   rmSync(dest, { recursive: true, force: true });
 });
 

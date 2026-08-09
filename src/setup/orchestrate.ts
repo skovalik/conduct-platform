@@ -364,8 +364,10 @@ export function runDoctor(input: SetupInput): SetupReport {
   notes.push(
     `doctor: ${verify.allPass ? "all checks pass" : "issues found"} across ${files.length} recorded artifact(s); nothing was changed`,
   );
+  const conflicts: string[] = [];
   for (const a of rec.artifacts) {
     if (a.standingConflict) {
+      conflicts.push(a.path);
       notes.push(
         a.standingConflict === "install"
           ? `standing conflict (install): ${a.path} never received our content; repair the file, then run resume`
@@ -373,7 +375,10 @@ export function runDoctor(input: SetupInput): SetupReport {
       );
     }
   }
-  return { verb: "doctor", verify, offers: [], usedFallback: false, onboarding: onboarding(), notes, errors: [] };
+  // Feed op.conflicts so exitCodeFor's existing mapping catches this (code 3):
+  // the file it found was skipped over a conflict, same as install/uninstall.
+  const op = { record: rec, conflicts, collisions: [], notes: [] };
+  return { verb: "doctor", op, verify, offers: [], usedFallback: false, onboarding: onboarding(), notes, errors: [] };
 }
 
 // Verb dispatch. install/update/resume run the (idempotent) install; uninstall and
