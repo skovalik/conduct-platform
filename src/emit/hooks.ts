@@ -86,6 +86,16 @@ function geminiHook(command: string): HookEmit {
   };
 }
 
+// SessionStart entries nest the command under `hooks[0]` for Claude but carry it
+// flat for Codex/Gemini (see the three shapes above). The two shapes never
+// collide (Claude entries have no top-level `command`; Codex/Gemini have no
+// nested `hooks[]`), so one accessor covers every harness's launcher read-back.
+export function sessionStartCommand(
+  entry: { command?: string; hooks?: Array<{ command?: string }> } | undefined,
+): string | undefined {
+  return entry?.command ?? entry?.hooks?.[0]?.command;
+}
+
 // Build the hook emission for a harness. `command` is what the SessionStart hook
 // runs (the orchestrator passes the absolute launcher invocation); it defaults to
 // a bare name for callers that only need the shape/classification.

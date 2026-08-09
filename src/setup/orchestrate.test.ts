@@ -458,6 +458,52 @@ test("hook: uninstall keeps the launcher while a SessionStart entry still refere
   rmSync(dest, { recursive: true, force: true });
 });
 
+test("hook: codex uninstall keeps the launcher while a SessionStart entry still references it", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "codex", tokenMap: TOKENS,
+    tiers: ["core" as const], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, hook: true, verifyMcp: false,
+  };
+  runVerb("install", base);
+  const cfgPath = join(dest, ".codex", "hooks.json");
+  // Codex's SessionStart entries carry `command` flat (no nested `hooks[]`); the
+  // user's extra entry inside our owned array must still keep the launcher.
+  const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+  cfg.hooks.SessionStart.push({ command: "users-extra" });
+  writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
+  const un = runVerb("uninstall", base);
+  assert.ok(existsSync(join(dest, ".conduct-platform", "hooks", "run-hook.cmd")), "launcher kept");
+  assert.ok(
+    un.notes.some((n) => /hook launcher kept/.test(n)),
+    "the keep is named: " + JSON.stringify(un.notes.filter((n) => /launcher/.test(n))),
+  );
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("hook: gemini uninstall keeps the launcher while a SessionStart entry still references it", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "gemini", tokenMap: TOKENS,
+    tiers: ["core" as const], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, hook: true, verifyMcp: false,
+  };
+  runVerb("install", base);
+  const cfgPath = join(dest, ".gemini", "settings.json");
+  const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+  cfg.hooks.SessionStart.push({ matcher: "startup", command: "users-extra" });
+  writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
+  const un = runVerb("uninstall", base);
+  assert.ok(existsSync(join(dest, ".conduct-platform", "hooks", "run-hook.cmd")), "launcher kept");
+  assert.ok(
+    un.notes.some((n) => /hook launcher kept/.test(n)),
+    "the keep is named: " + JSON.stringify(un.notes.filter((n) => /launcher/.test(n))),
+  );
+  rmSync(dest, { recursive: true, force: true });
+});
+
 test("hook: a clean uninstall removes both the entry and the launcher", () => {
   const dest = destDir();
   const statePath = join(dest, "_state.json");
