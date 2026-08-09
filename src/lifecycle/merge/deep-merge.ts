@@ -66,6 +66,26 @@ export function deepMergeAddOnly(
   deepMergeRecorded(target, source, undefined, prefix, { added, replaced: [], collisions });
 }
 
+// Read the value at a dotted path, or undefined when any segment is absent.
+export function valueAtPath(obj: Json, path: string): unknown {
+  let cur: unknown = obj;
+  for (const part of path.split(".")) {
+    if (!isPlainObject(cur)) return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
+// The desired key paths minus every path a collision disowns: a collision on
+// the path itself, on an ancestor, or on a descendant means the value there is
+// the user's (or cannot be attributed), so uninstall must never delete it.
+export function ownedAfterCollisions(desired: string[], collisions: string[]): string[] {
+  return desired.filter(
+    (k) =>
+      !collisions.some((c) => c === k || c.startsWith(k + ".") || k.startsWith(c + ".")),
+  );
+}
+
 export function deletePath(obj: Json, parts: string[]): void {
   const [head, ...rest] = parts;
   if (head === undefined) return;

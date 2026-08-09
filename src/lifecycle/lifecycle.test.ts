@@ -371,3 +371,104 @@ test("uninstall over a broken file retains the flagged entry instead of forgetti
   assert.ok(entry.region.keyPaths!.length > 0, "ownership data retained for the repaired retry");
   rmSync(dir, { recursive: true, force: true });
 });
+
+// --- items 2+3: ownership from merge results + divergence (hardening pass, commit C) ---
+
+function settingsPayload(dir: string): Payload {
+  return {
+    harness: "claude",
+    scope: "project",
+    root: dir,
+    formatVersion: "0.0.0",
+    tokenMap: {},
+    artifacts: [
+      {
+        path: join(dir, "settings.json"),
+        format: "json",
+        json: { hooks: { SessionStart: ["conduct-launcher"] } },
+        jsonKeyPaths: ["hooks.SessionStart"],
+      },
+    ],
+  };
+}
+
+test("PR2 repro: a collided key is never recorded as ours, and uninstall keeps the user's value", () => {
+  const { dir, statePath } = tmp();
+  writeFileSync(
+    join(dir, "settings.json"),
+    JSON.stringify({ hooks: { SessionStart: ["users-own-hook"] } }, null, 2),
+    "utf8",
+  );
+  const r = install(settingsPayload(dir), DATE, statePath);
+  assert.ok(r.collisions.includes("hooks.SessionStart"), "collision reported");
+  const rec = readState(statePath).state.installs[0]!;
+  assert.deepEqual(rec.artifacts[0]!.region.keyPaths, [], "collided key disowned in the record");
+  const u = uninstall(dir, "claude", {}, statePath);
+  assert.equal(u.conflicts.length, 0);
+  const after = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
+  assert.deepEqual(after.hooks.SessionStart, ["users-own-hook"], "user's hook SURVIVES uninstall");
+  assert.equal(readState(statePath).state.installs.length, 0, "record drops cleanly");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a collision on an ancestor disowns the leaves beneath it", () => {
+  const { dir, statePath } = tmp();
+  writeFileSync(join(dir, "settings.json"), JSON.stringify({ hooks: 5 }), "utf8");
+  install(settingsPayload(dir), DATE, statePath);
+  const rec = readState(statePath).state.installs[0]!;
+  assert.deepEqual(rec.artifacts[0]!.region.keyPaths, [], "leaf under a collided parent disowned");
+  const before = readFileSync(join(dir, "settings.json"), "utf8");
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(join(dir, "settings.json"), "utf8"), before, "file never rewritten");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("re-install keeps ownership (equal values are not collisions)", () => {
+  const { dir, statePath } = tmp();
+  install(settingsPayload(dir), DATE, statePath);
+  install(settingsPayload(dir), DATE, statePath);
+  const rec = readState(statePath).state.installs[0]!;
+  assert.deepEqual(rec.artifacts[0]!.region.keyPaths, ["hooks.SessionStart"], "still ours after re-install");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("uninstall leaves a diverged owned value in place, flagged; repaired retry finishes", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  const pristine = readFileSync(join(dir, ".mcp.json"), "utf8");
+  const edited = JSON.parse(pristine);
+  edited.mcpServers.recall.command = "users-replacement";
+  writeFileSync(join(dir, ".mcp.json"), JSON.stringify(edited, null, 2), "utf8");
+  const u1 = uninstall(dir, "claude", {}, statePath);
+  assert.ok(u1.conflicts.includes(join(dir, ".mcp.json")), "divergence is a conflict");
+  assert.ok(
+    JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8")).mcpServers.recall,
+    "diverged value left in place",
+  );
+  const st = readState(statePath).state;
+  assert.equal(st.installs[0]!.artifacts[0]!.standingConflict, "uninstall");
+  writeFileSync(join(dir, ".mcp.json"), pristine, "utf8"); // repair: restore what we wrote
+  const u2 = uninstall(dir, "claude", {}, statePath);
+  assert.equal(u2.conflicts.length, 0, "repaired value removes cleanly");
+  assert.equal(readState(statePath).state.installs.length, 0);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a legacy record without recorded values refuses attribution; update-then-uninstall repairs", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  const { state } = readState(statePath);
+  for (const a of state.installs[0]!.artifacts) delete a.region.recordedJson; // age the record
+  writeState(state, statePath);
+  const u1 = uninstall(dir, "claude", {}, statePath);
+  assert.ok(
+    u1.notes.some((n) => /predates recorded values.*run update first/.test(n)),
+    "repair path named",
+  );
+  assert.equal(readState(statePath).state.installs.length, 1, "record retained");
+  install(payload(dir), DATE, statePath); // update mints recorded values
+  const u2 = uninstall(dir, "claude", {}, statePath);
+  assert.equal(u2.conflicts.length, 0, "attributable after update; uninstall completes");
+  assert.equal(readState(statePath).state.installs.length, 0);
+  rmSync(dir, { recursive: true, force: true });
+});

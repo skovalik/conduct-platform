@@ -3,7 +3,7 @@
 // key paths (for example mcpServers.<our-server>). The merge ADDS our keys and
 // never clobbers a value the user already set. See ./deep-merge.ts.
 
-import { type Json, type ParseStatus, deepMergeRecorded, deletePath } from "./deep-merge.ts";
+import { type Json, type ParseStatus, deepMergeRecorded, deletePath, valueAtPath } from "./deep-merge.ts";
 
 export type { Json, ParseStatus };
 
@@ -47,6 +47,9 @@ export function mergeJsonAddOnly(existing: string, ours: Json): JsonMergeResult 
 export interface RemoveKeysResult {
   merged: string;
   status: ParseStatus; // parse-conflict: content untouched, nothing removed
+  // False when removal deleted nothing: the caller skips the write, so a file
+  // we own nothing in is never re-serialized (which clobbers user formatting).
+  changed: boolean;
 }
 
 export function removeJsonKeys(existing: string, keyPaths: string[]): RemoveKeysResult {
@@ -54,8 +57,32 @@ export function removeJsonKeys(existing: string, keyPaths: string[]): RemoveKeys
   try {
     base = existing.trim() ? (JSON.parse(existing) as Json) : {};
   } catch {
-    return { merged: existing, status: "parse-conflict" };
+    return { merged: existing, status: "parse-conflict", changed: false };
   }
+  const before = JSON.stringify(base);
   for (const p of keyPaths) deletePath(base, p.split("."));
-  return { merged: JSON.stringify(base, null, 2) + "\n", status: "ok" };
+  const changed = JSON.stringify(base) !== before;
+  return { merged: JSON.stringify(base, null, 2) + "\n", status: "ok", changed };
+}
+
+// Owned paths whose on-disk value differs from what we recorded writing: the
+// user changed a value inside a key we own, and deleting it would destroy
+// their edit. Absent-on-disk paths are not divergent (nothing left to remove).
+export function divergentOwnedPaths(
+  existing: string,
+  keyPaths: string[],
+  recordedJson: Json,
+): { status: ParseStatus; divergent: string[] } {
+  let base: Json = {};
+  try {
+    base = existing.trim() ? (JSON.parse(existing) as Json) : {};
+  } catch {
+    return { status: "parse-conflict", divergent: [] };
+  }
+  const divergent = keyPaths.filter((k) => {
+    const onDisk = valueAtPath(base, k);
+    if (onDisk === undefined) return false;
+    return JSON.stringify(onDisk) !== JSON.stringify(valueAtPath(recordedJson, k));
+  });
+  return { status: "ok", divergent };
 }

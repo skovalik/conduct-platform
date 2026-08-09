@@ -29,8 +29,9 @@ import {
 } from "./install-state.ts";
 import { collisionState } from "./collision.ts";
 import { upsertMarkdownRegion, removeMarkdownRegion } from "./merge/markdown.ts";
-import { mergeJsonWithRecord, removeJsonKeys, type Json } from "./merge/json.ts";
-import { mergeTomlWithRecord, removeTomlKeys } from "./merge/toml.ts";
+import { mergeJsonWithRecord, removeJsonKeys, divergentOwnedPaths, type Json } from "./merge/json.ts";
+import { mergeTomlWithRecord, removeTomlKeys, divergentOwnedPathsToml } from "./merge/toml.ts";
+import { ownedAfterCollisions } from "./merge/deep-merge.ts";
 
 export interface PayloadArtifact {
   path: string;
@@ -203,14 +204,21 @@ export function install(
       }
       merged = r.merged;
       collisions.push(...r.collisions);
+      // Ownership derives from what the merge ACTUALLY did: a collision on a
+      // path, an ancestor, or a descendant disowns it, so uninstall can never
+      // delete a value the user owns. The desired list alone recorded collided
+      // keys as ours, and uninstall then deleted the user's values.
+      const owned = ownedAfterCollisions(pa.jsonKeyPaths ?? [], r.collisions);
+      const disownedCount = (pa.jsonKeyPaths ?? []).length - owned.length;
       region = {
         format: pa.format,
-        keyPaths: pa.jsonKeyPaths ?? [],
+        keyPaths: owned,
         recordedJson: pa.json ?? {},
         hash: hashCanonical(JSON.stringify(pa.json ?? {})),
       };
       const repaired = r.replacedKeys.length ? `, repaired ${r.replacedKeys.length} owned` : "";
-      notes.push(`${cs}: merged ${r.addedKeys.length} ${pa.format} key(s)${repaired} into ${pa.path}`);
+      const disowned = disownedCount ? `, ${disownedCount} collided key(s) stay the user's` : "";
+      notes.push(`${cs}: merged ${r.addedKeys.length} ${pa.format} key(s)${repaired}${disowned} into ${pa.path}`);
       if (priorArt && !priorArt.region.recordedJson && r.collisions.length) {
         notes.push(
           `${pa.path}: the prior install predates recorded values; differing key(s) left as-is (${r.collisions.slice(0, 3).join(", ")}); uninstall + install to repair`,
@@ -346,14 +354,49 @@ export function uninstall(
       }
       finish(r.merged, "region");
     } else if (a.format === "json" || a.format === "toml") {
-      const rm =
+      const owned = a.region.keyPaths ?? [];
+      // Owning nothing (every key collided at install): never rewrite the
+      // user's file just to remove nothing; re-serializing clobbers their
+      // formatting (and TOML comments).
+      if (owned.length === 0) {
+        notes.push(`owned nothing in ${a.path}; file untouched`);
+        continue;
+      }
+      // A record predating recorded values cannot attribute what is ours:
+      // deleting owned paths blindly was exactly the delete-user-data bug.
+      // Keep, flag, and name the repair path.
+      if (!a.region.recordedJson) {
+        conflicts.push(a.path);
+        notes.push(
+          `conflict: ${a.path} cannot attribute owned values (record predates recorded values); run update first, then uninstall`,
+        );
+        retained.push({ ...a, region: { ...a.region }, standingConflict: "uninstall" });
+        continue;
+      }
+      const div =
         a.format === "json"
-          ? removeJsonKeys(existing, a.region.keyPaths ?? [])
-          : removeTomlKeys(existing, a.region.keyPaths ?? []);
-      if (rm.status === "parse-conflict") {
+          ? divergentOwnedPaths(existing, owned, a.region.recordedJson)
+          : divergentOwnedPathsToml(existing, owned, a.region.recordedJson);
+      if (div.status === "parse-conflict") {
         conflicts.push(a.path);
         notes.push(`conflict: ${a.path} (existing content could not be parsed; left untouched)`);
         retained.push({ ...a, region: { ...a.region }, standingConflict: "uninstall" });
+        continue;
+      }
+      if (div.divergent.length > 0) {
+        conflicts.push(a.path);
+        notes.push(
+          `conflict: ${a.path} owned key(s) changed since we wrote them (${div.divergent.slice(0, 3).join(", ")}); left in place`,
+        );
+        retained.push({ ...a, region: { ...a.region }, standingConflict: "uninstall" });
+        continue;
+      }
+      const rm =
+        a.format === "json"
+          ? removeJsonKeys(existing, owned)
+          : removeTomlKeys(existing, owned);
+      if (!rm.changed) {
+        notes.push(`nothing of ours present in ${a.path}; file untouched`);
         continue;
       }
       finish(rm.merged, "keys");

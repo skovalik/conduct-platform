@@ -5,7 +5,7 @@
 // clobbered.
 
 import { parse, stringify } from "smol-toml";
-import { type Json, type ParseStatus, deepMergeRecorded, deletePath } from "./deep-merge.ts";
+import { type Json, type ParseStatus, deepMergeRecorded, deletePath, valueAtPath } from "./deep-merge.ts";
 import type { RemoveKeysResult } from "./json.ts";
 
 export interface TomlMergeResult {
@@ -49,8 +49,30 @@ export function removeTomlKeys(existing: string, keyPaths: string[]): RemoveKeys
   try {
     base = existing.trim() ? (parse(existing) as Json) : {};
   } catch {
-    return { merged: existing, status: "parse-conflict" };
+    return { merged: existing, status: "parse-conflict", changed: false };
   }
+  const before = JSON.stringify(base);
   for (const p of keyPaths) deletePath(base, p.split("."));
-  return { merged: stringify(base) + "\n", status: "ok" };
+  const changed = JSON.stringify(base) !== before;
+  return { merged: stringify(base) + "\n", status: "ok", changed };
+}
+
+// TOML twin of json.ts divergentOwnedPaths (same semantics, smol-toml parser).
+export function divergentOwnedPathsToml(
+  existing: string,
+  keyPaths: string[],
+  recordedJson: Json,
+): { status: ParseStatus; divergent: string[] } {
+  let base: Json = {};
+  try {
+    base = existing.trim() ? (parse(existing) as Json) : {};
+  } catch {
+    return { status: "parse-conflict", divergent: [] };
+  }
+  const divergent = keyPaths.filter((k) => {
+    const onDisk = valueAtPath(base, k);
+    if (onDisk === undefined) return false;
+    return JSON.stringify(onDisk) !== JSON.stringify(valueAtPath(recordedJson, k));
+  });
+  return { status: "ok", divergent };
 }
