@@ -219,3 +219,36 @@ test("a standing-conflict artifact is excluded from the gate scan (exit-3 never 
   );
   rmSync(dest, { recursive: true, force: true });
 });
+
+// --- item 4: doctor leads with corruption (hardening pass, commit D) ---
+
+test("doctor refuses a corrupt state instead of reporting no-install-record", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest,
+    scope: "project" as const,
+    harness: "claude",
+    tokenMap: TOKENS,
+    tiers: ["core" as const],
+    acceptedTools: [],
+    committedAt: "2026-06-16",
+    packageRoot: REPO,
+    statePath,
+    emitRunner: FAIL_RUNNER,
+    verifyMcp: false,
+  };
+  runSetup(base);
+  const tampered = readFileSync(statePath, "utf8").replace(
+    /"selfFingerprint": "[0-9a-f]+"/,
+    '"selfFingerprint": "deadbeef"',
+  );
+  writeFileSync(statePath, tampered, "utf8");
+  const r = runVerb("doctor", base);
+  assert.ok(r.errors.length > 0, "doctor refuses");
+  assert.ok(
+    !r.notes.some((n) => /no install record/.test(n)),
+    "no false no-install-record report over the empty fallback state",
+  );
+  rmSync(dest, { recursive: true, force: true });
+});

@@ -46,7 +46,7 @@ import {
   type PayloadArtifact,
   type OpResult,
 } from "../lifecycle/lifecycle.ts";
-import { readState, findInstall } from "../lifecycle/install-state.ts";
+import { readState, findInstall, corruptStateMessage } from "../lifecycle/install-state.ts";
 import { verifyInstall, type VerifyResult } from "../verify/gate.ts";
 import { discoverabilitySheet } from "../onboarding/discoverability.ts";
 import { renderGuidedRun } from "../onboarding/guided-run.ts";
@@ -104,14 +104,6 @@ function refuse(verb: SetupVerb, message: string): SetupReport {
   };
 }
 
-function corruptStateMessage(path: string | undefined): string {
-  const p = path ?? "~/.conduct-platform/install-state.json";
-  return (
-    `install state at ${p} could not be validated (parse failure or fingerprint mismatch); ` +
-    `refusing to act on it. Inspect the file, or delete it to start fresh ` +
-    `(harnesses it tracked will need reinstalling).`
-  );
-}
 
 const SEEDED = new Set(["CONTINUE_HERE"]); // seeded, not filled at install
 
@@ -303,7 +295,11 @@ export function runSetup(input: SetupInput): SetupReport {
 // post-install repair loop the first user lacked: dead wiring shows up in one
 // command instead of a by-hand JSON-RPC session.
 export function runDoctor(input: SetupInput): SetupReport {
-  const { state } = readState(input.statePath);
+  const { state, corrupt } = readState(input.statePath);
+  // Doctor is where every refusal note sends the user; it must lead with the
+  // corruption rather than report "no install record" over the empty fallback
+  // state (which invites deleting the very history the refusals protect).
+  if (corrupt) return refuse("doctor", corruptStateMessage(input.statePath));
   const rec = findInstall(state, input.root, input.harness);
   const notes: string[] = [];
   if (!rec) {

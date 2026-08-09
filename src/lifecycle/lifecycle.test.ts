@@ -132,9 +132,12 @@ test("a user edit inside our region is detected as a conflict on update", () => 
 test("resume completes after a simulated crash (commitPoint false)", () => {
   const { dir, statePath } = tmp();
   install(payload(dir), DATE, statePath);
-  const raw = JSON.parse(readFileSync(statePath, "utf8"));
-  raw.installs[0].commitPoint = false; // pretend the commit-point write never happened
-  writeFileSync(statePath, JSON.stringify(raw), "utf8");
+  // Through readState/writeState so the fingerprint stays valid: this fixture
+  // represents a legitimate interrupted write, not a hand-tampered file (which
+  // the corrupt-state guard now correctly refuses).
+  const crash = readState(statePath);
+  crash.state.installs[0]!.commitPoint = false; // pretend the commit-point write never happened
+  writeState(crash.state, statePath);
   resume(payload(dir), DATE, statePath);
   assert.equal(
     readState(statePath).state.installs[0]!.commitPoint,
@@ -231,9 +234,9 @@ test("update preserves a user-edited owned json value and reports the collision"
 test("a record from before recorded values stays add-only and says so", () => {
   const { dir, statePath } = tmp();
   install(payload(dir), DATE, statePath);
-  const raw = JSON.parse(readFileSync(statePath, "utf8"));
-  for (const a of raw.installs[0].artifacts) delete a.region.recordedJson; // a v1-era record
-  writeFileSync(statePath, JSON.stringify(raw), "utf8");
+  const aged = readState(statePath);
+  for (const a of aged.state.installs[0]!.artifacts) delete a.region.recordedJson; // a v1-era record
+  writeState(aged.state, statePath); // valid fingerprint: an old record, not tampering
   const fixed = payload(dir);
   fixed.artifacts[1]!.json = { mcpServers: { recall: { command: "recall-mcp", args: [] } } };
   const r = install(fixed, DATE, statePath);
@@ -470,5 +473,32 @@ test("a legacy record without recorded values refuses attribution; update-then-u
   const u2 = uninstall(dir, "claude", {}, statePath);
   assert.equal(u2.conflicts.length, 0, "attributable after update; uninstall completes");
   assert.equal(readState(statePath).state.installs.length, 0);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// --- item 4: corrupt-state refusals at the lifecycle level (hardening pass, commit D) ---
+
+test("every lifecycle verb refuses a corrupt state and writes nothing", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  const valid = readFileSync(statePath, "utf8");
+  // Flavor 1: fingerprint mismatch (still parses; stale commitPoint readable).
+  writeFileSync(statePath, valid.replace(/"selfFingerprint": "[0-9a-f]+"/, '"selfFingerprint": "deadbeef"'), "utf8");
+  const tampered = readFileSync(statePath, "utf8");
+  for (const run of [
+    () => install(payload(dir), DATE, statePath),
+    () => uninstall(dir, "claude", {}, statePath),
+    () => resume(payload(dir), DATE, statePath),
+  ]) {
+    const r = run();
+    assert.ok(r.refused, "refused: " + JSON.stringify(r.notes));
+    assert.ok(!r.notes.includes("already complete"), "stale commitPoint never trusted");
+    assert.equal(readFileSync(statePath, "utf8"), tampered, "state file untouched by the refusal");
+  }
+  // Flavor 2: parse failure (the dangerous empty-state fallback).
+  writeFileSync(statePath, valid + "trailing garbage", "utf8");
+  const r2 = install(payload(dir), DATE, statePath);
+  assert.ok(r2.refused);
+  assert.ok(/could not be validated/.test(r2.refused!), "recovery note present");
   rmSync(dir, { recursive: true, force: true });
 });

@@ -26,6 +26,7 @@ import {
   findInstall,
   upsertInstall,
   removeInstall,
+  corruptStateMessage,
 } from "./install-state.ts";
 import { collisionState } from "./collision.ts";
 import { upsertMarkdownRegion, removeMarkdownRegion } from "./merge/markdown.ts";
@@ -102,7 +103,12 @@ export function install(
   committedAt: string,
   statePath?: string,
 ): OpResult {
-  const { state } = readState(statePath);
+  const { state, corrupt } = readState(statePath);
+  if (corrupt) {
+    // Acting on the fallback state would misread this update as a first
+    // install and permanently overwrite whatever history the file held.
+    return { conflicts: [], collisions: [], notes: [], refused: corruptStateMessage(statePath) };
+  }
   const prior = findInstall(state, payload.root, payload.harness);
   const conflicts: string[] = [];
   const collisions: string[] = [];
@@ -298,7 +304,10 @@ export function uninstall(
   opts: UninstallOptions = {},
   statePath?: string,
 ): OpResult {
-  const { state } = readState(statePath);
+  const { state, corrupt } = readState(statePath);
+  if (corrupt) {
+    return { conflicts: [], collisions: [], notes: [], refused: corruptStateMessage(statePath) };
+  }
   const rec = findInstall(state, root, harness);
   const conflicts: string[] = [];
   const collisions: string[] = [];
@@ -425,7 +434,13 @@ export function resume(
   committedAt: string,
   statePath?: string,
 ): OpResult {
-  const { state } = readState(statePath);
+  const { state, corrupt } = readState(statePath);
+  if (corrupt) {
+    // A fingerprint-mismatched state can still PARSE with a stale
+    // commitPoint: true; trusting it would answer "already complete" over an
+    // unvalidatable record. Refuse before the fast check.
+    return { conflicts: [], collisions: [], notes: [], refused: corruptStateMessage(statePath) };
+  }
   const rec = findInstall(state, payload.root, payload.harness);
   if (rec && rec.commitPoint) {
     return { record: rec, conflicts: [], collisions: [], notes: ["already complete"] };

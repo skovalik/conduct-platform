@@ -46,6 +46,18 @@ export interface ReadResult {
   corrupt: boolean; // fingerprint mismatch or parse failure
 }
 
+// The one refusal message every corrupt-state guard uses. Note the two flavors
+// behind `corrupt`: a fingerprint mismatch still yields the parsed records; a
+// parse failure yields the DANGEROUS empty state (acting on it reads a live
+// install as a first install), which is why every reader refuses.
+export function corruptStateMessage(path: string = statePath()): string {
+  return (
+    `install state at ${path} could not be validated (parse failure or fingerprint mismatch); ` +
+    `refusing to act on it. Inspect the file, or delete it to start fresh ` +
+    `(harnesses it tracked will need reinstalling).`
+  );
+}
+
 export function readState(path: string = statePath()): ReadResult {
   if (!existsSync(path)) return { state: emptyState(), corrupt: false };
   try {
