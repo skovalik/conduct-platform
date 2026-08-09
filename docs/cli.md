@@ -24,8 +24,15 @@ install), `rollback` (removes a partial), `rules` (re-asserts, no file changes),
 `doctor` (re-runs the verification gate, including MCP server handshakes, against
 an existing install; changes nothing; `committedAt` not required).
 
-Exit code: `0` on success, `1` if the verification gate failed (and the install
-was rolled back), `2` on a usage or input error.
+Exit codes (checked in this order: refusal, gate, conflicts):
+
+| Code | Meaning |
+|---|---|
+| `0` | Success. |
+| `1` | The verification gate failed. For install-shaped verbs the install was rolled back; for `doctor` it means failing checks were found and nothing was changed. |
+| `2` | Usage or input error (bad verb, unreadable input JSON, missing `committedAt`). |
+| `3` | Completed, but one or more artifacts were skipped over a conflict (a user-edited region, an unparseable or diverged file). The paths are in `op.conflicts`; the skipped artifacts carry a standing-conflict flag in the record and doctor names the repair per direction. |
+| `4` | Refused: nothing was written (for example a corrupt install state). The reason is in `errors`; a refusal short-circuits before staging, so it never carries a real gate result. |
 
 ## The input JSON
 
@@ -84,5 +91,6 @@ seeded (left as a placeholder), so do not put it in `tokenMap`.
 
 The CLI prints a JSON report: the lifecycle result, the verification gate
 outcome, the companion-tool offers, whether the owned fallback was used, the
-onboarding sheet, and notes. The agent surfaces those to the user (progressively,
-not all at once).
+onboarding sheet, notes, and `errors` (non-empty exactly when the run refused
+and wrote nothing; see exit code 4). The agent surfaces those to the user
+(progressively, not all at once).

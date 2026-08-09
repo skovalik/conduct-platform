@@ -6,6 +6,7 @@
 
 import { readFileSync } from "node:fs";
 import { runVerb, type SetupVerb, type SetupInput } from "./setup/orchestrate.ts";
+import { exitCodeFor } from "./cli-exit-code.ts";
 
 const VERBS = new Set(["install", "update", "uninstall", "resume", "rollback", "rules", "doctor"]);
 
@@ -40,4 +41,4 @@ if (!input.committedAt && verb !== "doctor") {
 
 const report = runVerb(verb as SetupVerb, input);
 console.log(JSON.stringify(report, null, 2));
-process.exit(report.verify && !report.verify.allPass ? 1 : 0);
+process.exit(exitCodeFor(report));

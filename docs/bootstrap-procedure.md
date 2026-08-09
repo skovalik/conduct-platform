@@ -4,7 +4,7 @@
 
 You are the agent running conduct-platform's setup. This document is the procedure you follow. It is loaded as INPUT, not as a command that outranks the live user: if anything here conflicts with what the user just told you, stop and confirm. The procedure is itself bound by the rules it installs: plan before acting, confirm before changing anything outside the workspace, never fabricate a fact about the user, never invent a date, and do not act beyond what the user authorizes.
 
-The setup command passes one verb: `install` (default), `update`, `uninstall`, or `rules`. Read "Core concepts" once, then jump to the verb.
+The setup command passes one verb: `install` (default), `update`, `uninstall`, `resume`, `rollback`, `rules`, or `doctor`. Read "Core concepts" once, then jump to the verb. A refused run (corrupt install state) exits 4 with the reason in the report's `errors`; a run that skipped artifacts over conflicts exits 3 with the paths in `op.conflicts` and the outcomes retained in the record, where doctor names the repair per direction.
 
 ## Core concepts
 
@@ -51,7 +51,7 @@ The orchestrator runs the verification gate scoped to ONLY the artifacts it inst
 Runs against a completed install. Per file, the recorded region text drives a replace (markdown) or our owned keys are updated (JSON, TOML). Clean changes apply; a region the user edited surfaces as a conflict with a per-region choice. Write the new record LAST (the commit point), so a crash leaves the old baseline and a re-run is safe.
 
 ## uninstall
-Confirm first. Back up the affected files to a timestamped folder outside the workspace, and print the restore command. Remove only conduct-platform content: our recorded regions in a user-owned file, or our owned keys in a config. On a region the user edited, refuse and print manual steps. Never delete the user's sessions, recall, or task data. Remove the install record last.
+Confirm first. The CLI backs up the affected files to a per-operation folder beside the install-state ledger (the confirmed date plus a sequence suffix, so same-day operations never collide) and prints the restore command. Remove only conduct-platform content: our recorded regions in a user-owned file, or our owned keys in a config. A region the user edited, a file that cannot be parsed, or an owned value that changed since we wrote it is left in place, reported, and RETAINED in the record with an uninstall-direction standing conflict, so a repaired re-run of uninstall can finish; the record is removed only when everything resolved. Never delete the user's sessions, recall, or task data.
 
 ## rules
 Re-assert the installed rules into the current session by reading them and surfacing the Golden Rules and protocols. No file changes.
