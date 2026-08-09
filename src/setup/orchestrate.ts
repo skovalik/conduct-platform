@@ -28,7 +28,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, relative, dirname } from "node:path";
 import { emitReal } from "../emit/emit-real.ts";
-import { emitHook, AGENTS_BANNER } from "../emit/hooks.ts";
+import { emitHook, sessionStartCommand, AGENTS_BANNER } from "../emit/hooks.ts";
 import { formatFor, substituteEmitted } from "../emit/generate.ts";
 import { readCanonical } from "../emit/emitters/canonical.ts";
 import {
@@ -453,8 +453,8 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
         const hooks = (a.region.recordedJson as { hooks?: { SessionStart?: unknown } } | undefined)
           ?.hooks?.SessionStart;
         if (Array.isArray(hooks)) {
-          const first = hooks[0] as { hooks?: Array<{ command?: string }> } | undefined;
-          launcherCmd = first?.hooks?.[0]?.command;
+          const first = hooks[0] as { command?: string; hooks?: Array<{ command?: string }> } | undefined;
+          launcherCmd = sessionStartCommand(first);
           hookCfgPath = a.path;
         }
       }
@@ -476,10 +476,10 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
           // file text. Unparseable (a standing conflict) keeps the launcher:
           // the entry may still be in there.
           const parsed = JSON.parse(readFileSync(hookCfgPath, "utf8")) as {
-            hooks?: { SessionStart?: Array<{ hooks?: Array<{ command?: string }> }> };
+            hooks?: { SessionStart?: Array<{ command?: string; hooks?: Array<{ command?: string }> }> };
           };
-          launcherStays = (parsed.hooks?.SessionStart ?? []).some((e) =>
-            (e.hooks ?? []).some((h) => h.command === launcherCmd),
+          launcherStays = (parsed.hooks?.SessionStart ?? []).some(
+            (e) => sessionStartCommand(e) === launcherCmd,
           );
         } catch {
           launcherStays = true; // unreadable or unparseable: keep the launcher
