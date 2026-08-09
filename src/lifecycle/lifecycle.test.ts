@@ -152,3 +152,76 @@ test("uninstall honors an explicit preserve-list", () => {
   assert.ok(mcp.mcpServers.recall, "preserved file left untouched");
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("a collided key is not recorded as ours, so uninstall leaves it alone", () => {
+  const { dir, statePath } = tmp();
+  const mcpPath = join(dir, ".mcp.json");
+  // The user already owns mcpServers.recall, with their own settings.
+  writeFileSync(
+    mcpPath,
+    JSON.stringify({ mcpServers: { recall: { command: "their-recall", args: ["--theirs"] } } }, null, 2),
+    "utf8",
+  );
+
+  const ins = install(payload(dir), DATE, statePath);
+  assert.ok(
+    ins.collisions.some((c) => c.startsWith("mcpServers.recall")),
+    "collision reported at install",
+  );
+
+  const rec = ins.record?.artifacts.find((a) => a.path === mcpPath);
+  assert.deepEqual(rec?.region.keyPaths, [], "ledger claims no ownership of the collided key");
+
+  uninstall(dir, "claude", {}, statePath);
+  const mcp = JSON.parse(readFileSync(mcpPath, "utf8"));
+  assert.equal(mcp.mcpServers.recall.command, "their-recall", "user's value survived uninstall");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a key we placed is still recorded and removed after a re-install (update)", () => {
+  const { dir, statePath } = tmp();
+  const mcpPath = join(dir, ".mcp.json");
+
+  install(payload(dir), DATE, statePath);
+  // Identical on re-install, so the merge adds nothing -- ownership must still hold.
+  const second = install(payload(dir), DATE, statePath);
+  const rec = second.record?.artifacts.find((a) => a.path === mcpPath);
+  assert.deepEqual(rec?.region.keyPaths, ["mcpServers.recall"], "still recorded on update");
+
+  uninstall(dir, "claude", {}, statePath);
+  const mcp = JSON.parse(readFileSync(mcpPath, "utf8"));
+  assert.ok(!mcp.mcpServers?.recall, "our key removed after an update+uninstall");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a collision on a parent path disowns our leaf paths beneath it", () => {
+  const { dir, statePath } = tmp();
+  const cfgPath = join(dir, "cfg.json");
+  // The user has a scalar where we want an object: the collision lands on the
+  // parent, and our leaves sit underneath a value they own.
+  writeFileSync(cfgPath, JSON.stringify({ tools: "mine" }, null, 2), "utf8");
+
+  const p: Payload = {
+    harness: "claude",
+    scope: "project",
+    root: dir,
+    formatVersion: "0.0.0",
+    tokenMap: {},
+    artifacts: [
+      {
+        path: cfgPath,
+        format: "json",
+        json: { tools: { a: 1, b: 2 } },
+        jsonKeyPaths: ["tools.a", "tools.b"],
+      },
+    ],
+  };
+  const ins = install(p, DATE, statePath);
+  const rec = ins.record?.artifacts.find((a) => a.path === cfgPath);
+  assert.deepEqual(rec?.region.keyPaths, [], "descendants of a collided parent are disowned");
+
+  uninstall(dir, "claude", {}, statePath);
+  const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+  assert.equal(cfg.tools, "mine", "user's scalar survived uninstall");
+  rmSync(dir, { recursive: true, force: true });
+});

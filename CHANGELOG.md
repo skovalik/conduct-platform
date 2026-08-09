@@ -12,6 +12,7 @@ All notable changes to conduct-platform. The release helper (`scripts/release.mj
 - CI generator guard (`scripts/ci-generator-check.mjs`): a required step that runs the real generator and fails if it falls back, so a broken primary path cannot silently degrade.
 - Fixed a Windows generator bug: `npx` (a `.cmd` shim) was spawned without a shell and always threw EINVAL, so the emit silently fell back on Windows; the real path is now runtime-verified for Claude and Codex.
 - CLI input-schema doc (`docs/cli.md`).
+- Fixed a data-loss bug in the install ledger: a JSON/TOML key that collided at install (the user already owned it, and the merge correctly preserved their value) was still recorded as ours, so uninstall deleted it. Ownership is now derived from the merge result, and a colliding path is disowned.
 - README rewritten in the author's voice; the maintainer PII scrub is no longer described anywhere in the public repo.
 - Bootstrap and lifecycle procedure doc (the interactive, provenance-checked install brain).
 - Post-install verification gate (no leftover tokens, no residual markers, links resolve, no secret-shaped values).

@@ -77,6 +77,18 @@ function priorRegionText(
   return a?.region.recordedText ?? "";
 }
 
+// Uninstall deletes exactly what's recorded here, so a path is owned only if no
+// collision overlaps it: on the path itself, an ancestor, or a descendant (which
+// can leave a sibling key behind on uninstall -- safer than deleting the user's).
+function ownedKeyPaths(desired: string[] | undefined, collisions: string[]): string[] {
+  if (!desired || desired.length === 0) return [];
+  if (collisions.length === 0) return [...desired];
+  return desired.filter(
+    (p) =>
+      !collisions.some((c) => p === c || p.startsWith(c + ".") || c.startsWith(p + ".")),
+  );
+}
+
 // install also serves as update: when a prior record exists, the recorded region
 // text drives a replace rather than an insert.
 export function install(
@@ -131,7 +143,7 @@ export function install(
       collisions.push(...r.collisions);
       region = {
         format: "json",
-        keyPaths: pa.jsonKeyPaths ?? [],
+        keyPaths: ownedKeyPaths(pa.jsonKeyPaths, r.collisions),
         hash: hashCanonical(JSON.stringify(pa.json ?? {})),
       };
       notes.push(`${cs}: merged ${r.addedKeys.length} json key(s) into ${pa.path}`);
@@ -141,7 +153,7 @@ export function install(
       collisions.push(...r.collisions);
       region = {
         format: "toml",
-        keyPaths: pa.jsonKeyPaths ?? [],
+        keyPaths: ownedKeyPaths(pa.jsonKeyPaths, r.collisions),
         hash: hashCanonical(JSON.stringify(pa.json ?? {})),
       };
       notes.push(`${cs}: merged ${r.addedKeys.length} toml key(s) into ${pa.path}`);
