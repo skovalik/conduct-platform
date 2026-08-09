@@ -55,8 +55,15 @@ test("hook degradation: other harnesses degrade to an AGENTS.md banner", () => {
   assert.ok(e.banner && e.banner.length > 0);
 });
 
-test("only Claude Code's hook shape is runtime-verified; others are docs-level", () => {
-  assert.equal(emitHook("claude").confidence, "runtime-verified");
+test("every hook shape is docs-level until a real harness restart proves firing", () => {
+  assert.equal(emitHook("claude").confidence, "docs-level");
   assert.equal(emitHook("codex").confidence, "docs-level");
   assert.equal(emitHook("gemini").confidence, "docs-level");
+  assert.equal(
+    emitHook("claude").configPath,
+    ".claude/settings.json",
+    "Claude Code reads hooks from settings.json; the old hooks/hooks.json was a dead path",
+  );
+  const cfg = emitHook("claude").config as { hooks: { SessionStart: Array<{ matcher: string }> } };
+  assert.ok(cfg.hooks.SessionStart[0]!.matcher.includes("resume"), "resume sessions covered");
 });

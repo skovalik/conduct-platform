@@ -33,17 +33,26 @@ export interface HookEmit {
   banner?: string;
 }
 
-// Claude Code: hooks.json with a SessionStart matcher invoking the launcher.
+// Claude Code reads hooks from the "hooks" key of .claude/settings.json (or
+// settings.local.json / the user-level settings), NOT from a standalone
+// .claude/hooks/hooks.json; the only hooks.json it knows is a PLUGIN's own,
+// a different mechanism. The old path meant the SessionStart reminder was
+// written to a file the harness never opened and silently never fired, while
+// carrying a runtime-verified stamp that had only verified the file write.
+// docs-level until a real Claude Code session restart proves firing.
 function claudeHook(command: string): HookEmit {
   return {
     harness: "claude",
     supportsHooks: true,
-    confidence: "runtime-verified",
-    configPath: ".claude/hooks/hooks.json",
+    confidence: "docs-level",
+    configPath: ".claude/settings.json",
     config: {
       hooks: {
         SessionStart: [
-          { matcher: "startup|clear|compact", hooks: [{ type: "command", command, async: false }] },
+          {
+            matcher: "startup|resume|clear|compact",
+            hooks: [{ type: "command", command, async: false }],
+          },
         ],
       },
     },

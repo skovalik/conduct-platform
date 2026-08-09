@@ -166,6 +166,7 @@ export function runSetup(input: SetupInput): SetupReport {
   const offers = buildToolOffers(input.tiers);
 
   const staging = mkdtempSync(join(tmpdir(), "cp-staging-"));
+  let hookIntent: { destCfgPath: string; confidence: string } | undefined;
   try {
     // 1. stage the canonical source (so emission never touches the destination)
     cpSync(join(pkg, ".rulesync"), join(staging, ".rulesync"), { recursive: true });
@@ -231,9 +232,11 @@ export function runSetup(input: SetupInput): SetupReport {
           }
           writeFileSync(stagedCfg, JSON.stringify({ ...existingCfg, ...cfg }, null, 2) + "\n", "utf8");
           if (!emit.files.includes(stagedCfg)) emit.files.push(stagedCfg);
-          notes.push(
-            `hook: native SessionStart wired (${input.harness} -> ${klass.configPath}); launcher at .conduct-platform/hooks (${klass.confidence}).`,
-          );
+          // The wired/not-wired note is decided AFTER the merge (step 7): at
+          // this point nothing has merged, and a user's own SessionStart entry
+          // can still collide and leave ours un-installed. Printing "wired"
+          // here was a lie whenever that happened.
+          hookIntent = { destCfgPath: join(dest, klass.configPath), confidence: klass.confidence };
         } else {
           notes.push("hook: requested, but the launcher scripts were not found in payload/hooks.");
         }
@@ -284,6 +287,25 @@ export function runSetup(input: SetupInput): SetupReport {
     };
     const op = lifecycleInstall(payload, input.committedAt, input.statePath);
     notes.push(...op.notes);
+
+    // Hook outcome, decided by what the merge ACTUALLY did (see 3b above).
+    if (hookIntent) {
+      const entry = op.record?.artifacts.find((a) => a.path === hookIntent!.destCfgPath);
+      const owned = entry?.region.keyPaths ?? [];
+      if (entry && !entry.standingConflict && owned.some((k) => k.startsWith("hooks"))) {
+        notes.push(
+          `hook: native SessionStart wired (${input.harness}); launcher at .conduct-platform/hooks (${hookIntent.confidence}).`,
+        );
+      } else if (entry?.standingConflict) {
+        notes.push(
+          `hook: NOT wired: ${hookIntent.destCfgPath} could not be merged (standing conflict); repair the file, then resume.`,
+        );
+      } else {
+        notes.push(
+          `hook: NOT wired: your settings file already carries a SessionStart entry (preserved as yours); add the launcher manually or clear it and re-run install.`,
+        );
+      }
+    }
 
     // 8. verify, scoped to ONLY our installed artifacts (never the user's tree).
     // The lifecycle commits as its last write, so we gate after and roll back on
@@ -371,18 +393,58 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
       // removal below: a refused uninstall must truly write nothing.
       const pre = readState(input.statePath);
       if (pre.corrupt) return refuse(verb, corruptStateMessage(input.statePath));
+      // Read-back guard for the launcher: remember the recorded launcher
+      // command BEFORE the uninstall (the record may be gone after), so we can
+      // check whether the SessionStart entry actually left the settings file.
+      const preRec = findInstall(pre.state, input.root, input.harness);
+      let launcherCmd: string | undefined;
+      let hookCfgPath: string | undefined;
+      for (const a of preRec?.artifacts ?? []) {
+        const hooks = (a.region.recordedJson as { hooks?: { SessionStart?: unknown } } | undefined)
+          ?.hooks?.SessionStart;
+        if (Array.isArray(hooks)) {
+          const first = hooks[0] as { hooks?: Array<{ command?: string }> } | undefined;
+          launcherCmd = first?.hooks?.[0]?.command;
+          hookCfgPath = a.path;
+        }
+      }
       const op = lifecycleUninstall(
         input.root,
         input.harness,
         { backupDir: backupDirFor(input.root, input.harness, input.committedAt, input.statePath) },
         input.statePath,
       );
-      // Remove the conduct-owned hook launcher (copied directly, not a lifecycle
-      // artifact). Best-effort; absent is fine.
-      try {
-        rmSync(join(input.root, ".conduct-platform", "hooks"), { recursive: true, force: true });
-      } catch {
-        // nothing to remove
+      // Delete the conduct-owned launcher ONLY when the hook entry actually
+      // left the settings file: a preserved or conflicted SessionStart that
+      // still references the launcher must keep it, or every session start
+      // errors on a dead command (the config file is one the harness READS).
+      let launcherStays = false;
+      if (launcherCmd && hookCfgPath && existsSync(hookCfgPath)) {
+        try {
+          // Structural check, not substring: the on-disk JSON escapes
+          // backslashes, so a raw Windows launcher path never matches the
+          // file text. Unparseable (a standing conflict) keeps the launcher:
+          // the entry may still be in there.
+          const parsed = JSON.parse(readFileSync(hookCfgPath, "utf8")) as {
+            hooks?: { SessionStart?: Array<{ hooks?: Array<{ command?: string }> }> };
+          };
+          launcherStays = (parsed.hooks?.SessionStart ?? []).some((e) =>
+            (e.hooks ?? []).some((h) => h.command === launcherCmd),
+          );
+        } catch {
+          launcherStays = true; // unreadable or unparseable: keep the launcher
+        }
+      }
+      if (launcherStays) {
+        op.notes.push(
+          "hook launcher kept: a SessionStart entry still references it in your settings file; remove the entry, then delete .conduct-platform/hooks",
+        );
+      } else {
+        try {
+          rmSync(join(input.root, ".conduct-platform", "hooks"), { recursive: true, force: true });
+        } catch {
+          // nothing to remove
+        }
       }
       return {
         verb,

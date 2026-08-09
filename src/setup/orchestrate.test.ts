@@ -122,7 +122,7 @@ test("hook: native SessionStart wired with the launcher installed (claude)", () 
   });
   assert.ok(existsSync(join(dest, ".conduct-platform", "hooks", "run-hook.cmd")), "launcher installed");
   assert.ok(existsSync(join(dest, ".conduct-platform", "hooks", "session-start")), "session-start installed");
-  const cfg = readFileSync(join(dest, ".claude", "hooks", "hooks.json"), "utf8");
+  const cfg = readFileSync(join(dest, ".claude", "settings.json"), "utf8");
   assert.ok(cfg.includes("run-hook.cmd"), "hook config references the installed launcher");
   assert.ok(report.verify?.allPass, "gate passes with the hook: " + JSON.stringify(report.verify?.checks));
   rmSync(dest, { recursive: true, force: true });
@@ -283,5 +283,67 @@ test("runVerb uninstall writes a real backup; same-day operations get distinct d
   const dirs = readdirSync(backupsRoot);
   assert.ok(dirs.length >= 2, "second same-day operation got its own dir: " + JSON.stringify(dirs));
   assert.ok(dirs.some((d) => /-2$/.test(d)), "refuse-reuse suffix applied");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+// --- item 6: hook path + honest wiring notes + launcher read-back (hardening pass, commit F) ---
+
+test("hook: a user's own SessionStart collides; the note says NOT wired and their entry survives", () => {
+  const dest = destDir();
+  mkdirSync(join(dest, ".claude"), { recursive: true });
+  writeFileSync(
+    join(dest, ".claude", "settings.json"),
+    JSON.stringify({ hooks: { SessionStart: [{ matcher: "startup", hooks: [{ type: "command", command: "users-own" }] }] } }, null, 2),
+    "utf8",
+  );
+  const report = runSetup({
+    root: dest, scope: "project", harness: "claude", tokenMap: TOKENS,
+    tiers: ["core"], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath: join(dest, "_state.json"), emitRunner: FAIL_RUNNER, hook: true, verifyMcp: false,
+  });
+  assert.ok(
+    report.notes.some((n) => /hook: NOT wired.*SessionStart entry/.test(n)),
+    "honest not-wired note: " + JSON.stringify(report.notes.filter((n) => /hook/.test(n))),
+  );
+  const cfg = JSON.parse(readFileSync(join(dest, ".claude", "settings.json"), "utf8"));
+  assert.equal(cfg.hooks.SessionStart[0].hooks[0].command, "users-own", "user's hook preserved");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("hook: uninstall keeps the launcher while a SessionStart entry still references it", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS,
+    tiers: ["core" as const], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, hook: true, verifyMcp: false,
+  };
+  runVerb("install", base);
+  const cfgPath = join(dest, ".claude", "settings.json");
+  // The user appends their own entry INSIDE our owned array: divergence leaves
+  // the key in place at uninstall, and the launcher must survive with it.
+  const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+  cfg.hooks.SessionStart.push({ matcher: "startup", hooks: [{ type: "command", command: "users-extra" }] });
+  writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
+  const un = runVerb("uninstall", base);
+  assert.ok(existsSync(join(dest, ".conduct-platform", "hooks", "run-hook.cmd")), "launcher kept");
+  assert.ok(
+    un.notes.some((n) => /hook launcher kept/.test(n)),
+    "the keep is named: " + JSON.stringify(un.notes.filter((n) => /launcher/.test(n))),
+  );
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("hook: a clean uninstall removes both the entry and the launcher", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS,
+    tiers: ["core" as const], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, hook: true, verifyMcp: false,
+  };
+  runVerb("install", base);
+  runVerb("uninstall", base);
+  assert.ok(!existsSync(join(dest, ".conduct-platform", "hooks")), "launcher removed with its entry");
   rmSync(dest, { recursive: true, force: true });
 });
