@@ -112,7 +112,7 @@ export const MANIFEST: DepEntry[] = [
     prereq: ["uvx"],
     confidence: "docs-verified",
     install: { method: "mcp", hint: "MCP server (needs uvx). Added to your harness's MCP config when you accept." },
-    mcp: { command: "uvx", args: ["--from", "serena-agent", "serena", "start-mcp-server"] },
+    mcp: { command: "uvx", args: ["--from", "serena-agent==1.7.0", "serena", "start-mcp-server"] },
   },
   {
     name: "context7",
@@ -122,7 +122,7 @@ export const MANIFEST: DepEntry[] = [
     prereq: ["npx"],
     confidence: "runtime-verified",
     install: { method: "mcp", hint: "MCP server (runs via npx). Added to your harness's MCP config when you accept." },
-    mcp: { command: "npx", args: ["-y", "@upstash/context7-mcp"] },
+    mcp: { command: "npx", args: ["-y", "@upstash/context7-mcp@4.0.0"] },
   },
   {
     name: "code-review",

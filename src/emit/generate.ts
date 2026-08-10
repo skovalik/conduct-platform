@@ -24,7 +24,10 @@ export function runRulesync(opts: GenerateOptions): string {
   const runner = opts.runner ?? "npx";
   const base = [
     "-y",
-    "rulesync@latest",
+    // Pinned: the emitter writes the rules, so an install-time fetch-latest of
+    // it was the sharpest supply-chain exposure in the pipeline (and made
+    // generator-path output nondeterministic across installs). Bump deliberately.
+    "rulesync@16.9.1",
     "generate",
     "-t",
     opts.targets.join(","),

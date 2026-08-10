@@ -6,9 +6,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { payloadFromEmitted, corpusArtifacts, buildToolOffers, effectiveMcpServers } from "./installer.ts";
 import { detect } from "../manifest/detect.ts";
 import { MANIFEST } from "../manifest/manifest.ts";
@@ -99,4 +100,19 @@ test("corpusArtifacts maps a memory corpus dir to memory/ markdown artifacts", (
   assert.ok(arts.every((a) => a.format === "markdown"));
   assert.ok(arts.some((a) => a.path.endsWith("feedback_x.md")));
   rmSync(corpus, { recursive: true, force: true });
+});
+
+// --- pinning pass: the two context7 wiring sites must never drift apart ---
+
+test("manifest mcp specs match the canonical mcp.json for names present in both", () => {
+  const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const canonical = JSON.parse(readFileSync(join(repo, ".rulesync", "mcp.json"), "utf8"))
+    .mcpServers as Record<string, { command: string; args?: string[] }>;
+  for (const e of MANIFEST) {
+    if (!e.mcp) continue;
+    const core = canonical[e.name];
+    if (!core) continue; // manifest-only servers (offered, not core) have one site
+    assert.equal(e.mcp.command, core.command, `${e.name}: command drift between manifest and canonical`);
+    assert.deepEqual(e.mcp.args, core.args ?? [], `${e.name}: args drift between manifest and canonical (accepted-tools wiring writes AFTER core, so the drifted pair resolves last-wins silently)`);
+  }
 });
