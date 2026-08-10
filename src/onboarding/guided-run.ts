@@ -71,14 +71,27 @@ export const GUIDED_RUN: GuidedStep[] = [
   },
 ];
 
-export function renderGuidedRun(): string {
+// Enterprise-only step: the first boundary-gate firing should be a rehearsal,
+// not an emergency. Inserted after Implement, before the snapshot habit.
+const ENTERPRISE_GATE_STEP: Omit<GuidedStep, "n"> = {
+  title: "Trip the boundary gate on purpose",
+  intent: "Meet the external-crossing gate in a rehearsal, so the first real one is familiar.",
+  prompt:
+    "Draft something that would cross your organization's boundary (an email, an external ticket, a publish). Watch the zone-3 gate fire: the artifact gets named, its data classification stated against your never-include list, and explicit confirmation requested. Resolve it correctly once by confirming a safe artifact, and once by withdrawing one that should not cross. That pair is the whole discipline.",
+};
+
+export function renderGuidedRun(profile: "personal" | "enterprise" = "personal"): string {
+  const steps: Array<Omit<GuidedStep, "n">> =
+    profile === "enterprise"
+      ? [...GUIDED_RUN.slice(0, 5), ENTERPRISE_GATE_STEP, ...GUIDED_RUN.slice(5)]
+      : [...GUIDED_RUN];
   const out: string[] = ["# Guided first run: one real plan-research-implement loop", ""];
-  for (const s of GUIDED_RUN) {
-    out.push(`## ${s.n}. ${s.title}`);
+  steps.forEach((s, i) => {
+    out.push(`## ${i + 1}. ${s.title}`);
     out.push(`_${s.intent}_`);
     out.push(s.prompt);
     out.push("");
-  }
+  });
   out.push(
     "Acceptance: you complete this loop unaided, keep one snapshot plus one wiki page, and run the close-out sweep at the end. That, not 'it installed', is the success criterion.",
   );

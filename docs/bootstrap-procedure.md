@@ -34,6 +34,23 @@ Summarize what you found. Confirm the scope. Tell the user the path implied by t
 ### Phase 2: research the user, then confirm (web off by default)
 Ask the user their name. With web search off unless they opt in, confirm role, focus, neurotype, working preferences, commit-attribution preference, and the screenshot convenience. Write biographical facts ONLY as a block the user pasted or confirmed item by item, never an inferred bio. Never invent a date. These confirmed values become the token map.
 
+### Phase 2e: context of use (the profile fork)
+Ask ONE question before anything tool-shaped: "Is this install for personal use, or for work inside an organization?" Personal: skip to Phase 3; nothing below applies and no enterprise content will ever be staged. Work: the install runs the **enterprise conduct** profile (`profile: "enterprise"` in the input), and you run the compliance interview now, in this order, confirming every answer and recording UNKNOWN honestly where the user cannot answer (an UNKNOWN becomes a follow-up on the onboarding sheet, never a guess):
+
+1. **Tier verification, from the account, not from memory (step 0).** Have the user run `/status` in their harness and open their account settings; read the organization and plan off the screen together. The answer decides which data-handling reality applies (a consumer plan's training toggle and retention, or an org workspace's commercial terms), and everyone's recollection of it is unreliable, including the employer's. Record what was SEEN, with the date, into `ACCOUNT_TIER_VERIFIED`.
+2. **Role and data neighborhood.** Exact role and function; whether their day-to-day touches unreleased results, regulatory correspondence, patient-level or personal data, deal terms. Becomes `ORG_ROLE` and shapes the never-include list.
+3. **The never-include list.** Enumerate, concretely and in the org's own vocabulary, the data classes that must never cross the boundary. Becomes `DATA_NEVER_PASTE` (comma-joined).
+4. **Org policy state.** Does a written AI acceptable-use policy, approved-tools list, or data-classification standard exist? Ask for the document, not a summary; if a related precedent exists (for example a restriction on meeting transcription around sensitive data), name it, since the rules should mirror lines the org already draws. None findable: record that, and the conservative defaults apply. Becomes `ORG_POLICY_STATE`.
+5. **Regulated-work triage.** Will any file this install touches ever be part of a regulated record or validated system? If yes: the tool stays outside that boundary, and the regulated-record rules in the boundary detail file apply to anything headed there.
+6. **Insider status**, where the org is public: blackout windows, pre-clearance, which upcoming events are market-sensitive. Behavioral rules only; record the fact.
+7. **Escalation contact.** Who hears about it when a gate trips: a name, a team, or an office. Becomes `COMPLIANCE_CONTACT`.
+8. **Authorization scope.** Who approved using this tooling for work, what exactly it covers (device, account, data classes, installing companions), and whether that approval is written anywhere. Do not assume the account's existence implies approval of everything; record what is actually known.
+
+The org name itself becomes `ORG_NAME`. All eight answers are confirmed facts under the same provenance discipline as Phase 2: the user said it or showed it, or it is recorded UNKNOWN.
+
+### Phase 2e continued: what the enterprise profile changes downstream
+Tell the user, before Phase 3, what the profile does: third-party companions are blocked pending the org's approval (a cleared-tools file the install scaffolds and only they maintain); the MCP set is gated the same way, core included; the boundary rules land in their always-loaded rules; a disclosure sheet is generated for whoever owns AI at the org; and the harness settings this install writes turn off the feedback and telemetry flows. Their org's own policies outrank all of it.
+
 ### Phase 3: detect tooling and offer the companion tools (read-only, names only)
 Inventory the harness, plugins, MCP servers, and the task tracker, names only. Then build the companion-tool offer (`buildToolOffers`): for each tool in the chosen tiers, its detected state and one of three actions (builtin, wire, offer-install). Present them PROGRESSIVELY, never as one wall:
 - Start with the core "start here" set only. For each: install-with-consent (you run its documented command after an explicit yes) or skip-with-instructions (it is detected later once present). An MCP tool whose prerequisites are present is wired into the harness MCP config on consent. Setup never auto-installs an external tool.

@@ -5,7 +5,7 @@
 // and EXPLAINED ("the author runs this because X; keep, adjust, or drop"), never
 // silently installed as law.
 
-export type RuleClass = "universal-core" | "offered-explained";
+export type RuleClass = "universal-core" | "offered-explained" | "required-when-enterprise";
 
 export interface RuleGroup {
   id: string;
@@ -39,7 +39,17 @@ export const RULE_SPLIT: RuleGroup[] = [
     ruleClass: "offered-explained",
     why: "The author wants an honest working partner over a validator. Keep it, soften it, or drop it to taste.",
   },
+  {
+    id: "enterprise-boundary",
+    title: "Enterprise boundary rules (three zones, gated offers, disclosure)",
+    ruleClass: "required-when-enterprise",
+    why: "In the enterprise conduct profile this group is installed as law, not offered: the boundary is the profile's reason to exist. It is absent entirely from personal installs.",
+  },
 ];
+
+export function requiredWhenEnterprise(): RuleGroup[] {
+  return RULE_SPLIT.filter((g) => g.ruleClass === "required-when-enterprise");
+}
 
 export function universalCore(): RuleGroup[] {
   return RULE_SPLIT.filter((g) => g.ruleClass === "universal-core");
@@ -50,12 +60,21 @@ export function offered(): RuleGroup[] {
 }
 
 // The offer text the bootstrap presents: each offered group with its rationale
-// and a keep/adjust/drop choice. Never silently installed.
-export function renderOffer(): string {
+// and a keep/adjust/drop choice. Never silently installed. The enterprise
+// boundary group is the exception and says so: in the enterprise profile it is
+// installed as law (the profile's reason to exist), never offered.
+export function renderOffer(profile: "personal" | "enterprise" = "personal"): string {
   const lines = ["These parts are OFFERED, not installed as law. For each: keep, adjust, or drop.\n"];
   for (const g of offered()) {
     lines.push(`- ${g.title}`);
     lines.push(`    Why the author runs it: ${g.why}`);
+  }
+  if (profile === "enterprise") {
+    lines.push("");
+    for (const g of requiredWhenEnterprise()) {
+      lines.push(`- ${g.title} (INSTALLED AS LAW in this profile, not offered)`);
+      lines.push(`    Why: ${g.why}`);
+    }
   }
   return lines.join("\n") + "\n";
 }

@@ -856,3 +856,23 @@ test("enterprise install: an accepted-but-blocked tool refuses pre-staging with 
   assert.ok(!existsSync(join(dest, "AGENTS.md")), "nothing written");
   rmSync(dest, { recursive: true, force: true });
 });
+
+test("onboarding variants: enterprise carries the gate rehearsal and profile sections; personal does not", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: ENTERPRISE_TOKENS,
+    tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16",
+    packageRoot: REPO, statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  const ent = runSetup({ ...base, profile: "enterprise" });
+  assert.ok(ent.onboarding.guidedRun.includes("Trip the boundary gate on purpose"), "gate rehearsal step present");
+  assert.ok(ent.onboarding.discoverability.includes("Enterprise conduct profile"), "enterprise sheet section");
+  assert.ok(ent.onboarding.ruleOffer.includes("INSTALLED AS LAW"), "boundary group not offered, installed");
+  rmSync(dest, { recursive: true, force: true });
+  const dest2 = destDir();
+  const per = runSetup({ ...base, root: dest2, statePath: join(dest2, "_state.json") });
+  assert.ok(!per.onboarding.guidedRun.includes("Trip the boundary gate"), "personal run has no gate step");
+  assert.ok(!per.onboarding.discoverability.includes("Enterprise conduct profile"));
+  rmSync(dest2, { recursive: true, force: true });
+});

@@ -26,7 +26,7 @@ const REACH_FOR: Record<string, string> = {
   voice: "when drafting in your established writing voice",
 };
 
-export function discoverabilitySheet(): string {
+export function discoverabilitySheet(profile: "personal" | "enterprise" = "personal"): string {
   const out: string[] = ["# What you now have, and when to reach for each", ""];
   const tiers: DepTier[] = ["core", "recommended", "optional"];
   for (const tier of tiers) {
@@ -45,6 +45,20 @@ export function discoverabilitySheet(): string {
   out.push("");
   out.push("## Built-in commands");
   for (const c of BUILTIN_COMMANDS) out.push(`- ${c.name}: ${c.when}`);
+  if (profile === "enterprise") {
+    out.push("");
+    out.push("## Enterprise conduct profile");
+    out.push(
+      "- The boundary rules live in your always-loaded rules; the detail is memory/enterprise_data-boundary.md.",
+    );
+    out.push(
+      "- Third-party companions above are blocked pending your organization's approval; approvals go in .conduct-platform/cleared-tools.json (yours to maintain, survives uninstall).",
+    );
+    out.push(
+      "- The disclosure sheet at memory/enterprise_disclosure-sheet.md is the one-pager for whoever owns AI tooling approval at your organization.",
+    );
+    out.push("- Your organization's own policies outrank all of this wherever they conflict.");
+  }
   return out.join("\n") + "\n";
 }
 

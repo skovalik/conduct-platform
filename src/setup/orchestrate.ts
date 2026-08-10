@@ -150,11 +150,11 @@ function listText(dir: string, acc: string[] = []): string[] {
   return acc;
 }
 
-function onboarding(): Onboarding {
+function onboarding(profile: "personal" | "enterprise" = "personal"): Onboarding {
   return {
-    discoverability: discoverabilitySheet(),
-    guidedRun: renderGuidedRun(),
-    ruleOffer: renderOffer(),
+    discoverability: discoverabilitySheet(profile),
+    guidedRun: renderGuidedRun(profile),
+    ruleOffer: renderOffer(profile),
   };
 }
 
@@ -449,7 +449,7 @@ export function runSetup(input: SetupInput): SetupReport {
       verify,
       offers,
       usedFallback: emit.usedFallback,
-      onboarding: onboarding(),
+      onboarding: onboarding(profile),
       notes,
       errors: op.refused ? [op.refused] : [],
     };
@@ -497,7 +497,7 @@ export function runDoctor(input: SetupInput): SetupReport {
   // Feed op.conflicts so exitCodeFor's existing mapping catches this (code 3):
   // the file it found was skipped over a conflict, same as install/uninstall.
   const op = { record: rec, conflicts, collisions: [], notes: [] };
-  return { verb: "doctor", op, verify, offers: [], usedFallback: false, onboarding: onboarding(), notes, errors: [] };
+  return { verb: "doctor", op, verify, offers: [], usedFallback: false, onboarding: onboarding(rec.profile ?? "personal"), notes, errors: [] };
 }
 
 // Verb dispatch. install/update/resume run the (idempotent) install; uninstall and
@@ -544,7 +544,7 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
             },
             offers: [],
             usedFallback: false,
-            onboarding: onboarding(),
+            onboarding: onboarding(input.profile ?? "personal"),
             notes,
             errors: [],
           };
@@ -556,7 +556,7 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
             op: { record: rec, conflicts: [], collisions: [], notes: [] },
             offers: [],
             usedFallback: false,
-            onboarding: onboarding(),
+            onboarding: onboarding(input.profile ?? "personal"),
             notes: ["already complete; run doctor to re-verify"],
             errors: [],
           };
@@ -632,7 +632,7 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
         op,
         offers: [],
         usedFallback: false,
-        onboarding: onboarding(),
+        onboarding: onboarding(input.profile ?? "personal"),
         notes: op.notes,
         errors: op.refused ? [op.refused] : [],
       };
@@ -645,7 +645,7 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
           clearedTools: readClearedTools(input.root).names,
         }),
         usedFallback: false,
-        onboarding: onboarding(),
+        onboarding: onboarding(input.profile ?? "personal"),
         notes: ["rules re-asserted into the session (no file changes)"],
         errors: [],
       };
