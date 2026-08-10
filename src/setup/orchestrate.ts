@@ -189,11 +189,20 @@ function renderDisclosureSheet(
       : "- Nothing was excluded: no third-party servers were requested.",
     "- Session logs, memory files, and the searchable store live on this machine only, under the install root and the user profile.",
     "",
-    "## Deliberately turned off by this install's settings fragment",
-    "",
-    "- Vendor telemetry, error reporting, feedback surveys, and the feedback/bug/transcript-share commands (their transcripts carry long vendor retention).",
-    "- Web fetch and web search run ask-first.",
-    "",
+    ...(harness === "claude"
+      ? [
+          "## Deliberately turned off by this install's settings fragment",
+          "",
+          "- Vendor telemetry, error reporting, feedback surveys, and the feedback/bug/transcript-share commands (their transcripts carry long vendor retention).",
+          "- Web fetch and web search run ask-first.",
+          "",
+        ]
+      : [
+          "## Harness settings",
+          "",
+          `- No settings fragment is written for this harness (${harness}) today; the deterministic controls above apply to Claude Code installs only. The boundary rules still apply in full, and turning off this harness's own telemetry and feedback flows is a manual step for the org to direct.`,
+          "",
+        ]),
     "## What this install does NOT cover (org-level by nature)",
     "",
     "- Contractual data terms with the AI vendor (the account tier is that contract), network controls and DLP, managed settings the org may deliver (they outrank this install by the harness's own precedence), vendor security review and procurement, validation and quality-system sign-off, credential issuance.",
