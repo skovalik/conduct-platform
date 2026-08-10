@@ -17,7 +17,7 @@ A reviewer reading this file, the README, and the source should be able to cite 
 
 1. **Canonical source.** Tokenized, generic rules, commands, hooks, skills, subagents, MCP config, the memory scaffold, and name-free exemplars. Personal facts are tokens, filled per user.
 2. **Emission.** The AGENTS.md floor reaches every AGENTS.md-reading harness; a generator (rulesync) emits the richer components per harness; conduct-platform owns a minimal Codex emitter and the universal AGENTS.md floor as the wired fallback, so if the generator is unavailable Codex keeps native rules and MCP and every other harness gets the floor. Substitution is tokenize-last with a per-format escaper. The orchestrator (`src/setup/orchestrate.ts`) composes detect, emit, substitute, merge, and the gate into one runnable install.
-3. **The engine.** The interactive bootstrap, the lifecycle and state engine, the dependency manifest with per-OS detection, the memory scaffold with exemplars, and the transfer and onboarding layer.
+3. **The engine.** The interactive bootstrap, the lifecycle and state engine, the dependency manifest with per-OS detection and provenance, the memory scaffold with exemplars, the transfer and onboarding layer, and the install profiles: personal (the default, byte-identical to pre-profile behavior, proven by a committed snapshot in CI) and enterprise conduct (the compliance interview, boundary rules, provenance-gated companions, and the generated disclosure sheet).
 
 ## Derivation
 

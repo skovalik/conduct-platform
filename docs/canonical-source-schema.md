@@ -88,6 +88,15 @@ Carried from conduct, unchanged in meaning (filled per user, never assumed):
 `{{SCREENSHOT_PATH}}` · `{{DETECTED_TOOLING}}` · `{{CONTINUE_HERE}}` (seeded, not
 filled).
 
+The enterprise conduct profile adds six more, filled from the compliance
+interview's confirmed answers and appearing ONLY in enterprise-conditional
+content (`payload/enterprise/`, which is repo-authored, outside the promote
+sync, and never staged for personal installs, so a personal install neither
+sees nor misses them):
+
+`{{ORG_NAME}}` · `{{ORG_ROLE}}` · `{{ACCOUNT_TIER_VERIFIED}}` ·
+`{{DATA_NEVER_PASTE}}` · `{{COMPLIANCE_CONTACT}}` · `{{ORG_POLICY_STATE}}`.
+
 The token set is a FIXED allowlist. The substitution step touches only these
 names, so it never collides with a generator's own placeholders (rulesync, for
 example, rewrites a command's `$ARGUMENTS` to the target-native `{{args}}`, which
