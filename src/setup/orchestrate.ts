@@ -150,6 +150,78 @@ function listText(dir: string, acc: string[] = []): string[] {
   return acc;
 }
 
+// The enterprise disclosure sheet: what this install is, who authored each
+// piece, what data flows where, and what was deliberately turned off. Written
+// with token placeholders; tokenize-last personalizes it like any staged file.
+function renderDisclosureSheet(
+  offers: ToolOffer[],
+  wiredServers: string[],
+  blockedServers: string[],
+  harness: string,
+): string {
+  const out: string[] = [
+    "# Enterprise conduct: disclosure sheet",
+    "",
+    "For the owner of AI tooling approval at {{ORG_NAME}}. Generated at install for {{USER_NAME}} ({{ORG_ROLE}}); account tier as verified at install: {{ACCOUNT_TIER_VERIFIED}}. This install is a rules-and-configuration layer for the user's AI coding harness; the org's own policies outrank it everywhere.",
+    "",
+    "## What is installed, and who authored it",
+    "",
+  ];
+  for (const o of offers) {
+    const state =
+      o.action === "builtin"
+        ? "installed (ships with conduct-platform)"
+        : o.action === "blocked-pending-approval"
+          ? "BLOCKED pending org approval"
+          : o.action === "wire"
+            ? "offered (wired only on explicit consent)"
+            : "offered (user installs separately on consent)";
+    out.push(`- ${o.name}: ${state}. Author: ${o.provenance.author} (${o.provenance.origin}); source: ${o.provenance.source}; license: ${o.provenance.license}.`);
+  }
+  out.push(
+    "",
+    "## Data flows",
+    "",
+    `- The harness (${harness}) sends prompts and file context to its AI vendor under the account's terms; the verified tier above is the governing contract. conduct-platform itself has NO telemetry and sends nothing anywhere.`,
+    `- MCP servers wired for this install (each an independent local process): ${wiredServers.length ? wiredServers.join(", ") : "none"}.`,
+    blockedServers.length
+      ? `- Excluded pending org approval (third-party, not on the cleared list): ${blockedServers.join(", ")}.`
+      : "- Nothing was excluded: no third-party servers were requested.",
+    "- Session logs, memory files, and the searchable store live on this machine only, under the install root and the user profile.",
+    "",
+    "## Deliberately turned off by this install's settings fragment",
+    "",
+    "- Vendor telemetry, error reporting, feedback surveys, and the feedback/bug/transcript-share commands (their transcripts carry long vendor retention).",
+    "- Web fetch and web search run ask-first.",
+    "",
+    "## What this install does NOT cover (org-level by nature)",
+    "",
+    "- Contractual data terms with the AI vendor (the account tier is that contract), network controls and DLP, managed settings the org may deliver (they outrank this install by the harness's own precedence), vendor security review and procurement, validation and quality-system sign-off, credential issuance.",
+    "",
+    "The org's approval record for third-party companions lives at .conduct-platform/cleared-tools.json, maintained by the org side, never edited by conduct-platform, and it survives uninstall.",
+  );
+  return out.join("\n") + "\n";
+}
+
+// The destination MCP configs the enterprise blocked-server probe reads,
+// per harness. Read-only; a named exception to artifact scoping.
+function probeConfigPaths(dest: string, harness: string): string[] {
+  if (harness === "claude") return [join(dest, ".mcp.json"), join(dest, ".claude", "settings.json")];
+  if (harness === "codex") return [join(dest, ".codex", "config.toml")];
+  if (harness === "gemini") return [join(dest, ".gemini", "settings.json")];
+  return [join(dest, ".mcp.json")];
+}
+
+// Doctor's blocked set is computed from CURRENT reality, not the record: the
+// manifest's third-party MCP-capable names minus whatever the on-disk cleared
+// list approves today, so a revoked approval reads red on the next doctor run.
+function doctorBlockedServers(root: string): string[] {
+  const cleared = new Set(readClearedTools(root).names);
+  return MANIFEST.filter(
+    (e) => e.install.method === "mcp" && provenanceOf(e.name).origin === "third-party" && !cleared.has(e.name),
+  ).map((e) => e.name);
+}
+
 function onboarding(profile: "personal" | "enterprise" = "personal"): Onboarding {
   return {
     discoverability: discoverabilitySheet(profile),
@@ -258,6 +330,48 @@ export function runSetup(input: SetupInput): SetupReport {
     const emit = emitReal(staging, input.harness, { runner: input.emitRunner });
     notes.push(...emit.notes);
 
+    // 3a. enterprise + claude: the DETERMINISTIC half of the boundary. The
+    // judgment rules are advisory; this fragment is what the harness enforces:
+    // vendor-bound feedback and telemetry flows off, the project MCP set pinned
+    // to exactly what survived the gate, and web tools set to ask. Staged at
+    // the harness path via the hook-config precedent so it flows substitution,
+    // ownership (per-key env, leaf arrays), and the merge (a user's existing
+    // settings collide-and-preserve, never clobbered). The hook step below
+    // spreads into this same staged file, so both compose.
+    if (profile === "enterprise" && input.harness === "claude") {
+      const fragPath = join(staging, ".claude", "settings.json");
+      mkdirSync(dirname(fragPath), { recursive: true });
+      let existingFrag: Record<string, unknown> = {};
+      if (existsSync(fragPath)) {
+        try {
+          existingFrag = JSON.parse(readFileSync(fragPath, "utf8")) as Record<string, unknown>;
+        } catch {
+          existingFrag = {};
+        }
+      }
+      const fragment = {
+        ...existingFrag,
+        env: {
+          DISABLE_TELEMETRY: "1",
+          DISABLE_ERROR_REPORTING: "1",
+          CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+          DISABLE_FEEDBACK_COMMAND: "1",
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+          ...(existingFrag["env"] as Record<string, unknown> | undefined),
+        },
+        enabledMcpjsonServers: Object.keys(eff.servers),
+        permissions: {
+          ask: ["WebFetch", "WebSearch"],
+          ...(existingFrag["permissions"] as Record<string, unknown> | undefined),
+        },
+      };
+      writeFileSync(fragPath, JSON.stringify(fragment, null, 2) + "\n", "utf8");
+      if (!emit.files.includes(fragPath)) emit.files.push(fragPath);
+      notes.push(
+        "enterprise: settings fragment staged (.claude/settings.json): feedback and telemetry flows off, MCP set pinned to the gated set, web tools ask-first.",
+      );
+    }
+
     // Honesty: a non-Codex fallback is the AGENTS.md floor only, so any accepted
     // MCP tools were written to the staged mcp.json but not emitted. Say so.
     if (emit.usedFallback && input.harness !== "codex") {
@@ -344,6 +458,20 @@ export function runSetup(input: SetupInput): SetupReport {
       } else {
         notes.push("enterprise: enterprise_data-boundary.md missing from payload; detail file NOT staged.");
       }
+
+      // 4c. The disclosure sheet: the one-pager the user hands to whoever owns
+      // AI tooling approval at the org. Generated from live install data
+      // (offers with provenance, the gated MCP set, what the fragment turned
+      // off), written into staged memory so substitution personalizes it and
+      // the lifecycle owns it like any corpus file. Token placeholders are
+      // deliberate: step 5 fills them.
+      mkdirSync(stagedMemory, { recursive: true });
+      writeFileSync(
+        join(stagedMemory, "enterprise_disclosure-sheet.md"),
+        renderDisclosureSheet(offers, Object.keys(eff.servers), eff.blocked, input.harness),
+        "utf8",
+      );
+      notes.push("enterprise: disclosure sheet generated (memory/enterprise_disclosure-sheet.md).");
     }
 
     // 5. tokenize-last across emitted + corpus + scaffold; seeded tokens stay
@@ -407,6 +535,8 @@ export function runSetup(input: SetupInput): SetupReport {
       files: installedPaths,
       mcpHandshake: input.verifyMcp !== false,
       profile,
+      blockedServers: eff.blocked,
+      probeConfigs: probeConfigPaths(dest, input.harness),
     });
     if (!verify.allPass) {
       const rb = lifecycleUninstall(
@@ -475,10 +605,13 @@ export function runDoctor(input: SetupInput): SetupReport {
     return { verb: "doctor", offers: [], usedFallback: false, onboarding: onboarding(), notes, errors: [] };
   }
   const files = rec.artifacts.filter((a) => !a.standingConflict).map((a) => a.path);
+  const docProfile = rec.profile ?? "personal";
   const verify = verifyInstall(input.root, {
     files,
     mcpHandshake: true,
-    profile: rec.profile ?? "personal",
+    profile: docProfile,
+    blockedServers: docProfile === "enterprise" ? doctorBlockedServers(input.root) : undefined,
+    probeConfigs: probeConfigPaths(input.root, input.harness),
   });
   notes.push(
     `doctor: ${verify.allPass ? "all checks pass" : "issues found"} across ${files.length} recorded artifact(s); nothing was changed`,

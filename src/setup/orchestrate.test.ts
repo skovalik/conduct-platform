@@ -876,3 +876,49 @@ test("onboarding variants: enterprise carries the gate rehearsal and profile sec
   assert.ok(!per.onboarding.discoverability.includes("Enterprise conduct profile"));
   rmSync(dest2, { recursive: true, force: true });
 });
+
+// --- enterprise arc commit 5: settings fragment, disclosure sheet, blocked-server probe ---
+
+test("enterprise claude install writes the settings fragment and the disclosure sheet", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const r = runSetup({
+    root: dest, scope: "project", harness: "claude", tokenMap: ENTERPRISE_TOKENS,
+    tiers: ["core"], acceptedTools: [], committedAt: "2026-06-16",
+    packageRoot: REPO, statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+    profile: "enterprise", hook: true,
+  });
+  assert.ok(r.verify?.allPass, "green: " + JSON.stringify(r.verify?.checks));
+  const cfg = JSON.parse(readFileSync(join(dest, ".claude", "settings.json"), "utf8"));
+  assert.equal(cfg.env.DISABLE_TELEMETRY, "1", "telemetry off");
+  assert.equal(cfg.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, "1", "nonessential traffic off");
+  assert.ok(Array.isArray(cfg.enabledMcpjsonServers), "mcp set pinned");
+  assert.ok(!cfg.enabledMcpjsonServers.includes("context7"), "gated server not in the pinned set");
+  assert.deepEqual(cfg.permissions.ask, ["WebFetch", "WebSearch"], "web tools ask-first");
+  assert.ok(cfg.hooks?.SessionStart, "hook coexists with the fragment in one file");
+  const sheet = readFileSync(join(dest, "memory", "enterprise_disclosure-sheet.md"), "utf8");
+  assert.ok(sheet.includes("ExampleOrg"), "sheet personalized");
+  assert.ok(sheet.includes("BLOCKED pending org approval"), "blocked entries disclosed");
+  assert.ok(sheet.includes("Excluded pending org approval") && sheet.includes("context7"), "core exclusion disclosed");
+  assert.ok(!sheet.includes("{{"), "no leftover tokens in the sheet");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("blocked-server probe: a surviving blocked server in a dest config fails the gate and doctor", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: ENTERPRISE_TOKENS,
+    tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16",
+    packageRoot: REPO, statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+    profile: "enterprise" as const,
+  };
+  // A pre-existing user config carrying the blocked server: the probe must see it.
+  writeFileSync(join(dest, ".mcp.json"), JSON.stringify({ mcpServers: { context7: { command: "npx" } } }), "utf8");
+  const r = runSetup(base);
+  assert.equal(r.verify?.allPass, false, "gate fails on the survivor");
+  const check = r.verify!.checks.find((c) => c.name === "blocked-servers-absent")!;
+  assert.ok(!check.pass && /context7/.test(check.detail), "the survivor is named: " + check.detail);
+  assert.ok(r.notes.some((n) => /rolled back/.test(n)), "install rolled back");
+  rmSync(dest, { recursive: true, force: true });
+});

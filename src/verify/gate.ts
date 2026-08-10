@@ -80,6 +80,14 @@ export function verifyInstall(
     // personal asserts it is absent. Omitted (unit tests, legacy callers) skips
     // the check entirely.
     profile?: "personal" | "enterprise";
+    // Enterprise: servers the gate must prove ABSENT from the destination's
+    // live MCP configs. A named exception to artifact scoping: the fallback
+    // path records no MCP artifact, and a survivor from a prior install lives
+    // in the DESTINATION config, so the probe reads the named dest paths
+    // read-only. Unparseable probe content fails closed: an unverifiable
+    // config cannot prove a blocked server absent.
+    blockedServers?: string[];
+    probeConfigs?: string[];
   } = {},
 ): VerifyResult {
   // With an explicit file list (the install record's artifacts) scan ONLY those,
@@ -151,6 +159,48 @@ export function verifyInstall(
     pass: secretHits.length === 0,
     detail: [...new Set(secretHits)].slice(0, 5).join("; ") || "no secret-shaped values",
   });
+
+  // 4c. Blocked servers are absent from the destination's live MCP configs.
+  if (opts.profile === "enterprise" && (opts.blockedServers?.length ?? 0) > 0) {
+    const hits: string[] = [];
+    const unverifiable: string[] = [];
+    for (const cfg of opts.probeConfigs ?? []) {
+      if (!existsFile(cfg)) continue;
+      const raw = readFileSync(cfg, "utf8");
+      let names: string[] = [];
+      try {
+        if (cfg.toLowerCase().endsWith(".toml")) {
+          const m = raw.match(/^\s*\[mcp_servers\.([A-Za-z0-9_-]+)\]/gm) ?? [];
+          names = m.map((s) => s.replace(/^\s*\[mcp_servers\./, "").replace(/\]$/, ""));
+        } else {
+          const parsed = JSON.parse(raw) as {
+            mcpServers?: Record<string, unknown>;
+            mcp_servers?: Record<string, unknown>;
+          };
+          names = [
+            ...Object.keys(parsed.mcpServers ?? {}),
+            ...Object.keys(parsed.mcp_servers ?? {}),
+          ];
+        }
+      } catch {
+        unverifiable.push(relative(root, cfg));
+        continue;
+      }
+      for (const b of opts.blockedServers!) {
+        if (names.includes(b)) hits.push(`${relative(root, cfg)}: ${b}`);
+      }
+    }
+    checks.push({
+      name: "blocked-servers-absent",
+      pass: hits.length === 0 && unverifiable.length === 0,
+      detail:
+        hits.length > 0
+          ? `blocked server(s) present: ${hits.slice(0, 5).join("; ")}`
+          : unverifiable.length > 0
+            ? `cannot verify (unparseable config): ${unverifiable.join("; ")}`
+            : "no blocked servers in the destination configs",
+    });
+  }
 
   // 4b. Enterprise content matches the profile: the boundary section and the
   // detail file are present exactly when the profile says they should be. A
