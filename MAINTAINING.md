@@ -14,6 +14,7 @@ This file is for the maintainer. Users run setup; the maintainer edits the canon
 
 - **Engine and tooling** (`src/`, docs, CI): normal open source. Contributors open PRs directly to the repo. The promote sync never touches `src/`, so contributed code is never overwritten.
 - **Rules and memory corpus** (`.rulesync/`, `payload/memory/`): the source of truth is your workspace. A rule contribution routes through you: adopt it into your own setup, then promote. The promote is a three-way merge, so a rule added on the repo side surfaces as a conflict to resolve, never a silent clobber.
+- **Enterprise content** (`payload/enterprise/`): repo-authored, NOT promote-synced. The maintainer's own workspace runs the personal profile, so there is no live enterprise setup to project from; the boundary section and detail file are edited here directly, like `src/`, and the promote sync never touches them.
 
 ## Shipping a change
 

@@ -22,7 +22,11 @@ All of this ships in the repo and runs with no external install. The companion t
 
 ## Companion tools (offered during setup, not bundled)
 
-conduct-platform does not ship other people's tools. Setup detects what you already have and offers each one, install-with-consent or skip-with-instructions, so you decide what to add. Accepted MCP tools are wired into your harness's config; none of it is required to run the rules and memory.
+conduct-platform offers other people's tools with consent, never fetching anything silently: setup detects what you already have and offers each one, install-with-consent or skip-with-instructions, with its provenance (author, source, verified license) shown on the offer. Accepted MCP tools are wired into your harness's config; none of it is required to run the rules and memory.
+
+## The enterprise conduct profile
+
+For installs at work, setup asks one fork question (personal or work) and the work answer runs the **enterprise conduct** profile: a compliance interview whose first step reads the account tier off the actual account (recollections are unreliable, including the employer's), boundary rules in your always-loaded rules (internal work free; tool additions stop-and-check; anything crossing the org boundary names itself and asks), third-party companions blocked pending your organization's approval via a cleared-tools file only your org maintains, the whole MCP set gated the same way (core included), a settings fragment that turns off the vendor feedback and telemetry flows and pins the MCP set, and a generated disclosure sheet for whoever owns AI tooling approval at your organization. Your organization's own policies outrank all of it, and personal installs are byte-identical to what they were before the profile existed (a committed snapshot proves it in CI).
 
 **Suggested first (core):**
 

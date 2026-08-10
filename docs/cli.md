@@ -43,6 +43,7 @@ Exit codes (checked in this order: refusal, gate, conflicts):
 | `harness` | string | yes | The target harness: `claude`, `codex`, `gemini`, `antigravity`, or another name (others get the AGENTS.md floor). |
 | `tokenMap` | object | yes | The confirmed token values (see below). Fill every token you confirmed; omit `CONTINUE_HERE` (it is seeded, not filled). |
 | `tiers` | string[] | yes | Which companion tiers to consider: `core`, `recommended`, `optional`. |
+| `profile` | `"personal"` \| `"enterprise"` | no | The install profile, a field on this JSON (there is no CLI flag). Omitted: a prior record's profile wins on every verb, else `personal`. An explicit profile differing from the recorded one refuses with exit `4`; the supported transition is uninstall, then reinstall. Enterprise expects the six enterprise tokens in `tokenMap` and gates third-party companions and MCP servers against `.conduct-platform/cleared-tools.json` at the root (fail-closed). |
 | `acceptedTools` | string[] | no | Tool names the user consented to. Accepted MCP tools are wired into the harness MCP config. |
 | `hook` | boolean | no | Apply the SessionStart reminder (project scope, explicit yes). |
 | `committedAt` | string | yes | The install date you confirmed. Required; the CLI never invents it. |
