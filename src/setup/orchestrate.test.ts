@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { runSetup, runVerb } from "./orchestrate.ts";
 import { readState, writeState } from "../lifecycle/install-state.ts";
 import { statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { exitCodeFor } from "../cli-exit-code.ts";
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -665,5 +666,107 @@ test("resume with a standing uninstall conflict still refuses to run the pipelin
     "resume did NOT reinstall what the uninstall removed",
   );
   assert.ok(r.op!.conflicts.includes(cfgPath), "the standing conflict is still reported");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+// --- enterprise arc commit 1: the personal-mode snapshot net ---
+// A personal install's destination output is a frozen contract: the enterprise
+// profile must never change it. The fixture is committed; a deliberate change
+// to personal output regenerates it consciously (delete the file, re-run).
+
+test("personal install output matches the committed snapshot manifest", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  runSetup({
+    root: dest,
+    scope: "project",
+    harness: "claude",
+    tokenMap: TOKENS,
+    tiers: ["core"],
+    acceptedTools: [],
+    committedAt: "2026-06-16",
+    packageRoot: REPO,
+    statePath,
+    emitRunner: FAIL_RUNNER,
+    verifyMcp: false,
+  });
+  const files: Record<string, string> = {};
+  const walk = (d: string): void => {
+    for (const e of readdirSync(d)) {
+      if (e === "_state.json" || e === "backups") continue;
+      const p = join(d, e);
+      if (statSync(p).isDirectory()) walk(p);
+      else {
+        const rel = p.slice(dest.length + 1).replace(/\\/g, "/");
+        files[rel] = createHash("sha256").update(readFileSync(p)).digest("hex");
+      }
+    }
+  };
+  walk(dest);
+  const fixturePath = join(REPO, "src", "setup", "fixtures", "personal-install.snapshot.json");
+  if (!existsSync(fixturePath)) {
+    mkdirSync(join(REPO, "src", "setup", "fixtures"), { recursive: true });
+    writeFileSync(fixturePath, JSON.stringify(files, null, 2) + "\n", "utf8");
+  }
+  const expected = JSON.parse(readFileSync(fixturePath, "utf8"));
+  assert.deepEqual(files, expected, "personal install output drifted from the committed snapshot");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+// --- enterprise arc commit 1: profile resolution is record-driven and verb-independent ---
+
+test("profile: recorded wins when input omits it, on every verb that reaches runSetup", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS,
+    tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16",
+    packageRoot: REPO, statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  const r1 = runSetup({ ...base, profile: "enterprise" });
+  assert.equal(r1.op?.record?.profile, "enterprise", "profile recorded");
+  // A bare install (the engine's normal update path) with NO profile must stay
+  // enterprise: this is the orphan-disaster guard.
+  const r2 = runSetup(base);
+  assert.equal(r2.errors.length, 0, "no refusal when the input omits the profile");
+  assert.equal(r2.op?.record?.profile, "enterprise", "recorded profile carried");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("profile: an explicit differing profile refuses with nothing written", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS,
+    tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16",
+    packageRoot: REPO, statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  runSetup(base); // personal by default
+  const before = readFileSync(join(dest, "AGENTS.md"), "utf8");
+  const r = runSetup({ ...base, profile: "enterprise" });
+  assert.ok(r.errors.length > 0, "transition refused: " + JSON.stringify(r.errors));
+  assert.ok(/uninstall/i.test(r.errors[0]!), "the honest path is named");
+  assert.equal(r.op, undefined, "nothing written");
+  assert.equal(exitCodeFor(r), 4, "refusal exit code");
+  assert.equal(readFileSync(join(dest, "AGENTS.md"), "utf8"), before, "destination untouched");
+  assert.equal(readState(statePath).state.installs[0]!.profile ?? "personal", "personal", "record unchanged");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("profile: legacy records read as personal; a personal install over one proceeds", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS,
+    tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16",
+    packageRoot: REPO, statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  runSetup(base);
+  const st = readState(statePath);
+  delete st.state.installs[0]!.profile; // simulate a pre-profile record
+  writeState(st.state, statePath);
+  const r = runSetup({ ...base, profile: "personal" });
+  assert.equal(r.errors.length, 0, "explicit personal over a legacy record is not a transition");
+  assert.equal(r.op?.record?.profile, "personal");
   rmSync(dest, { recursive: true, force: true });
 });

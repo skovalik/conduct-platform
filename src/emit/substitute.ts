@@ -23,6 +23,15 @@ export const TOKEN_NAMES: string[] = [
   "SCREENSHOT_PATH",
   "DETECTED_TOOLING",
   "CONTINUE_HERE",
+  // Enterprise-profile tokens: filled from the compliance interview's confirmed
+  // answers. They appear only in enterprise-conditional content, which personal
+  // installs never stage, so a personal install never sees or misses them.
+  "ORG_NAME",
+  "ORG_ROLE",
+  "ACCOUNT_TIER_VERIFIED",
+  "DATA_NEVER_PASTE",
+  "COMPLIANCE_CONTACT",
+  "ORG_POLICY_STATE",
 ];
 
 // Escape a value for placement inside a string of the given format. Markdown has

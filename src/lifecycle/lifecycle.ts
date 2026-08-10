@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { dirname, join, basename, relative, isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
-import type { Scope, ArtifactFormat, Artifact, InstallRecord } from "./types.ts";
+import type { Scope, ArtifactFormat, Artifact, InstallRecord, InstallProfile } from "./types.ts";
 import { hashCanonical } from "./hash.ts";
 import {
   readState,
@@ -49,6 +49,9 @@ export interface Payload {
   formatVersion: string;
   tokenMap: Record<string, string>;
   artifacts: PayloadArtifact[];
+  // Resolved by the orchestrator (input, else the recorded profile, else
+  // personal); the lifecycle records it verbatim and never resolves defaults.
+  profile?: InstallProfile;
 }
 
 export interface OpResult {
@@ -130,6 +133,7 @@ export function install(
     // remain tracked (stale but removable) rather than becoming orphans.
     artifacts: prior ? prior.artifacts.map((a) => ({ ...a, region: { ...a.region } })) : [],
     commitPoint: false,
+    profile: payload.profile ?? prior?.profile,
   };
   upsertInstall(state, rec);
   writeState(state, statePath); // open the ledger (commitPoint still false)

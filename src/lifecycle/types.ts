@@ -46,6 +46,12 @@ export interface Artifact {
   standingConflict?: "install" | "uninstall";
 }
 
+// The install profile. Enterprise adds the compliance layer (boundary rules,
+// gated offers, the disclosure sheet); personal is the default and the shape
+// every pre-profile record reads as. Transitions between profiles are refused
+// in place: the honest path is uninstall, then reinstall under the new one.
+export type InstallProfile = "personal" | "enterprise";
+
 export interface InstallRecord {
   id: string;
   scope: Scope;
@@ -56,6 +62,8 @@ export interface InstallRecord {
   committedAt: string; // ISO date the user confirmed; never invented
   artifacts: Artifact[];
   commitPoint: boolean; // true only once the whole install completed
+  // Absent on records that predate profiles: personal by construction.
+  profile?: InstallProfile;
 }
 
 export interface InstallState {

@@ -52,7 +52,7 @@ import { discoverabilitySheet } from "../onboarding/discoverability.ts";
 import { renderGuidedRun } from "../onboarding/guided-run.ts";
 import { renderOffer } from "../onboarding/rule-split.ts";
 import { MANIFEST, type DepTier } from "../manifest/manifest.ts";
-import type { Scope } from "../lifecycle/types.ts";
+import type { Scope, InstallProfile } from "../lifecycle/types.ts";
 
 export type SetupVerb = "install" | "update" | "uninstall" | "resume" | "rollback" | "rules" | "doctor";
 
@@ -69,6 +69,11 @@ export interface SetupInput {
   statePath?: string; // override the install-state path (tests isolate it)
   emitRunner?: string; // test seam: a failing runner forces the owned fallback
   verifyMcp?: boolean; // gate handshakes the wired MCP servers (default true); tests pass false to stay hermetic
+  // The install profile. Omitted: a prior record's profile wins (verb-
+  // independent: install, update, and resume all resolve here), else personal.
+  // An explicit profile that DIFFERS from the recorded one refuses: in-place
+  // transitions are not supported in v1 (uninstall, then reinstall).
+  profile?: InstallProfile;
 }
 
 export interface Onboarding {
@@ -158,6 +163,25 @@ export function runSetup(input: SetupInput): SetupReport {
   // run over a refusal's empty artifact list, would pass vacuously green).
   const pre = readState(input.statePath);
   if (pre.corrupt) return refuse("install", corruptStateMessage(input.statePath));
+
+  // Resolve the profile RECORD-FIRST and verb-independently: install-over-prior
+  // is the engine's normal update path, so a bare install with no profile over
+  // an enterprise root must stay enterprise (a verb-scoped rule would orphan
+  // every enterprise artifact through the most common verb). An explicit
+  // differing profile refuses; first install defaults personal.
+  const priorRec = findInstall(pre.state, input.root, input.harness);
+  const recordedProfile: InstallProfile | undefined = priorRec
+    ? (priorRec.profile ?? "personal")
+    : undefined;
+  const profile: InstallProfile = input.profile ?? recordedProfile ?? "personal";
+  if (recordedProfile && input.profile && input.profile !== recordedProfile) {
+    return refuse(
+      "install",
+      `this root is installed under the "${recordedProfile}" profile; switching to ` +
+        `"${input.profile}" in place is not supported. Uninstall (removes recorded ` +
+        `artifacts cleanly), then reinstall under the new profile.`,
+    );
+  }
 
   const pkg = input.packageRoot ?? process.cwd();
   const accepted = input.acceptedTools ?? [];
@@ -284,6 +308,7 @@ export function runSetup(input: SetupInput): SetupReport {
       formatVersion: "0.0.0",
       tokenMap: input.tokenMap,
       artifacts,
+      profile,
     };
     const op = lifecycleInstall(payload, input.committedAt, input.statePath);
     notes.push(...op.notes);
