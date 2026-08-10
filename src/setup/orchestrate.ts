@@ -195,6 +195,22 @@ export function runSetup(input: SetupInput): SetupReport {
     // 1. stage the canonical source (so emission never touches the destination)
     cpSync(join(pkg, ".rulesync"), join(staging, ".rulesync"), { recursive: true });
 
+    // 1b. enterprise profile: inject the boundary section into the staged ROOT
+    // rule (reaching the generator AND the owned fallback identically, since
+    // both emit from staging), and never stage it otherwise. Personal staging
+    // simply never contains enterprise content or its tokens.
+    if (profile === "enterprise") {
+      const sectionSrc = join(pkg, "payload", "enterprise", "root-section.md");
+      if (existsSync(sectionSrc)) {
+        const section = readFileSync(sectionSrc, "utf8").replace(/^<!--[\s\S]*?-->\s*\n/, "");
+        const rootRule = join(staging, ".rulesync", "rules", "operating-rules.md");
+        writeFileSync(rootRule, readFileSync(rootRule, "utf8").trimEnd() + "\n\n" + section, "utf8");
+        notes.push("enterprise: boundary section injected into the root rule.");
+      } else {
+        notes.push("enterprise: root-section.md missing from payload; boundary section NOT injected.");
+      }
+    }
+
     // 2. effective MCP set (core + accepted optional) -> staged mcp.json
     const core = readCanonical(join(staging, ".rulesync")).mcpServers;
     const eff = effectiveMcpServers(core, accepted);
@@ -284,6 +300,18 @@ export function runSetup(input: SetupInput): SetupReport {
       cpSync(join(pkg, "scaffold"), stagedScaffold, { recursive: true });
     }
 
+    // 4b. enterprise profile: the on-demand boundary detail file rides the
+    // corpus plumbing (substitution, ownership, gate, uninstall) into memory/.
+    if (profile === "enterprise") {
+      const detailSrc = join(pkg, "payload", "enterprise", "enterprise_data-boundary.md");
+      if (existsSync(detailSrc)) {
+        mkdirSync(stagedMemory, { recursive: true });
+        copyFileSync(detailSrc, join(stagedMemory, "enterprise_data-boundary.md"));
+      } else {
+        notes.push("enterprise: enterprise_data-boundary.md missing from payload; detail file NOT staged.");
+      }
+    }
+
     // 5. tokenize-last across emitted + corpus + scaffold; seeded tokens stay
     const missing = new Set<string>();
     const toFill = [...emit.files, ...listText(stagedMemory), ...listText(stagedScaffold)];
@@ -341,7 +369,11 @@ export function runSetup(input: SetupInput): SetupReport {
     // gate-fail rollback. They surface through op.conflicts instead.
     const installedPaths =
       op.record?.artifacts.filter((a) => !a.standingConflict).map((a) => a.path) ?? [];
-    const verify = verifyInstall(dest, { files: installedPaths, mcpHandshake: input.verifyMcp !== false });
+    const verify = verifyInstall(dest, {
+      files: installedPaths,
+      mcpHandshake: input.verifyMcp !== false,
+      profile,
+    });
     if (!verify.allPass) {
       const rb = lifecycleUninstall(
         dest,
@@ -385,7 +417,11 @@ export function runDoctor(input: SetupInput): SetupReport {
     return { verb: "doctor", offers: [], usedFallback: false, onboarding: onboarding(), notes, errors: [] };
   }
   const files = rec.artifacts.filter((a) => !a.standingConflict).map((a) => a.path);
-  const verify = verifyInstall(input.root, { files, mcpHandshake: true });
+  const verify = verifyInstall(input.root, {
+    files,
+    mcpHandshake: true,
+    profile: rec.profile ?? "personal",
+  });
   notes.push(
     `doctor: ${verify.allPass ? "all checks pass" : "issues found"} across ${files.length} recorded artifact(s); nothing was changed`,
   );

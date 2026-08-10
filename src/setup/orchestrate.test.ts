@@ -719,7 +719,7 @@ test("profile: recorded wins when input omits it, on every verb that reaches run
   const dest = destDir();
   const statePath = join(dest, "_state.json");
   const base = {
-    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS,
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: ENTERPRISE_TOKENS,
     tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16",
     packageRoot: REPO, statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
   };
@@ -768,5 +768,53 @@ test("profile: legacy records read as personal; a personal install over one proc
   const r = runSetup({ ...base, profile: "personal" });
   assert.equal(r.errors.length, 0, "explicit personal over a legacy record is not a transition");
   assert.equal(r.op?.record?.profile, "personal");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+// --- enterprise arc commit 2: the boundary rules land exactly when they should ---
+
+const ENTERPRISE_TOKENS: Record<string, string> = {
+  ...TOKENS,
+  ORG_NAME: "ExampleOrg",
+  ORG_ROLE: "clinical development",
+  ACCOUNT_TIER_VERIFIED: "Enterprise workspace, verified via /status 2026-06-16",
+  DATA_NEVER_PASTE: "unreleased trial data, regulatory correspondence, deal terms, patient-level data, credentials",
+  COMPLIANCE_CONTACT: "the org compliance office",
+  ORG_POLICY_STATE: "written AI policy pending; conservative defaults apply",
+};
+
+test("enterprise install injects the boundary section, stages the detail file, and the gate proves it", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const report = runSetup({
+    root: dest, scope: "project", harness: "claude", tokenMap: ENTERPRISE_TOKENS,
+    tiers: ["core"], acceptedTools: [], committedAt: "2026-06-16",
+    packageRoot: REPO, statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+    profile: "enterprise",
+  });
+  const agents = readFileSync(join(dest, "AGENTS.md"), "utf8");
+  assert.ok(agents.includes("## Enterprise Conduct: the ExampleOrg boundary"), "section injected + tokenized");
+  assert.ok(agents.includes("unreleased trial data"), "never-paste classes substituted");
+  const detail = readFileSync(join(dest, "memory", "enterprise_data-boundary.md"), "utf8");
+  assert.ok(detail.includes("ExampleOrg"), "detail file tokenized");
+  assert.ok(!detail.includes("{{ORG_NAME}}"), "no leftover enterprise tokens");
+  const check = report.verify!.checks.find((c) => c.name === "enterprise-content-matches-profile")!;
+  assert.ok(check.pass, "profile-content check passes: " + check.detail);
+  assert.ok(report.verify!.allPass, "gate green: " + JSON.stringify(report.verify!.checks));
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("personal install carries no enterprise content, and the gate asserts the absence", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const report = runSetup({
+    root: dest, scope: "project", harness: "claude", tokenMap: TOKENS,
+    tiers: ["core"], acceptedTools: [], committedAt: "2026-06-16",
+    packageRoot: REPO, statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  });
+  assert.ok(!readFileSync(join(dest, "AGENTS.md"), "utf8").includes("Enterprise Conduct"), "no section");
+  assert.ok(!existsSync(join(dest, "memory", "enterprise_data-boundary.md")), "no detail file");
+  const check = report.verify!.checks.find((c) => c.name === "enterprise-content-matches-profile")!;
+  assert.ok(check.pass, "absence asserted: " + check.detail);
   rmSync(dest, { recursive: true, force: true });
 });

@@ -72,7 +72,15 @@ function existsFile(p: string): boolean {
 
 export function verifyInstall(
   root: string,
-  opts: { seededTokens?: string[]; files?: string[]; mcpHandshake?: boolean } = {},
+  opts: {
+    seededTokens?: string[];
+    files?: string[];
+    mcpHandshake?: boolean;
+    // The install profile: enterprise asserts the boundary content is present;
+    // personal asserts it is absent. Omitted (unit tests, legacy callers) skips
+    // the check entirely.
+    profile?: "personal" | "enterprise";
+  } = {},
 ): VerifyResult {
   // With an explicit file list (the install record's artifacts) scan ONLY those,
   // so the gate never reads or false-fails on the user's unrelated files. Without
@@ -143,6 +151,29 @@ export function verifyInstall(
     pass: secretHits.length === 0,
     detail: [...new Set(secretHits)].slice(0, 5).join("; ") || "no secret-shaped values",
   });
+
+  // 4b. Enterprise content matches the profile: the boundary section and the
+  // detail file are present exactly when the profile says they should be. A
+  // personal install carrying enterprise content (or the inverse) is a staging
+  // bug this catches at the gate, not at the user's first session.
+  if (opts.profile) {
+    const mdFiles = files.filter((f) => f.toLowerCase().endsWith(".md"));
+    const sectionPresent = mdFiles.some((f) =>
+      readFileSync(f, "utf8").includes("## Enterprise Conduct:"),
+    );
+    const detailPresent = files.some((f) =>
+      f.replace(/\\/g, "/").endsWith("/enterprise_data-boundary.md"),
+    );
+    const wantEnterprise = opts.profile === "enterprise";
+    const pass = wantEnterprise ? sectionPresent && detailPresent : !sectionPresent && !detailPresent;
+    checks.push({
+      name: "enterprise-content-matches-profile",
+      pass,
+      detail: wantEnterprise
+        ? `enterprise: section ${sectionPresent ? "present" : "MISSING"}, detail file ${detailPresent ? "present" : "MISSING"}`
+        : `personal: enterprise section ${sectionPresent ? "PRESENT (must not be)" : "absent"}, detail file ${detailPresent ? "PRESENT (must not be)" : "absent"}`,
+    });
+  }
 
   // 5. (opt-in) Wired MCP servers actually handshake. This is the check the first
   // release lacked: an unrunnable launch command shipped clean because nothing
