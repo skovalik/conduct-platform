@@ -24,10 +24,6 @@ All of this ships in the repo and runs with no external install. The companion t
 
 conduct-platform offers other people's tools with consent, never fetching anything silently: setup detects what you already have and offers each one, install-with-consent or skip-with-instructions, with its provenance (author, source, verified license) shown on the offer. Accepted MCP tools are wired into your harness's config; none of it is required to run the rules and memory.
 
-## The enterprise conduct profile
-
-For installs at work, setup asks one fork question (personal or work) and the work answer runs the **enterprise conduct** profile: a compliance interview whose first step reads the account tier off the actual account (recollections are unreliable, including the employer's), boundary rules in your always-loaded rules (internal work free; tool additions stop-and-check; anything crossing the org boundary names itself and asks), third-party companions blocked pending your organization's approval via a cleared-tools file only your org maintains, the whole MCP set gated the same way (core included), a settings fragment that turns off the vendor feedback and telemetry flows and pins the MCP set, and a generated disclosure sheet for whoever owns AI tooling approval at your organization. Your organization's own policies outrank all of it, and personal installs are byte-identical to what they were before the profile existed (a committed snapshot proves it in CI).
-
 **Suggested first (core):**
 
 - **[recall](https://github.com/skovalik/aurochs-recall)** - cross-session memory: a searchable record of past work.
@@ -50,6 +46,10 @@ For installs at work, setup asks one fork question (personal or work) and the wo
 
 - **[voice](https://github.com/skovalik/aurochs-voice)** - draft in your established writing voice.
 
+## The enterprise conduct profile
+
+For installs at work, setup asks one fork question (personal or work) and the work answer runs the **enterprise conduct** profile: a compliance interview whose first step reads the account tier off the actual account (recollections are unreliable, including the employer's), boundary rules in your always-loaded rules (internal work free; tool additions stop-and-check; anything crossing the org boundary names itself and asks), third-party companions blocked pending your organization's approval via a cleared-tools file only your org maintains, the whole MCP set gated the same way (core included), a settings fragment that turns off the vendor feedback and telemetry flows and pins the MCP set, and a generated disclosure sheet for whoever owns AI tooling approval at your organization. Your organization's own policies outrank all of it, and personal installs are byte-identical to what they were before the profile existed (a committed snapshot proves it in CI).
+
 ## How it is shaped (three layers)
 
 1. **Canonical source.** One tokenized, generic source: rules, commands, hooks, skills, subagents, MCP config, the memory scaffold, and name-free exemplars. Personal facts are tokens (`{{USER_NAME}}` and the like), filled per user, never assumed. It is a tokenized, name-free projection of the author's live workspace.
@@ -60,16 +60,16 @@ For installs at work, setup asks one fork question (personal or work) and the wo
 
 1. You run setup on your harness. It detects your OS, your harness, and your installed tooling (names only, never secrets), and offers the companion tools that pair well.
 2. It assembles your confirmed facts and tool choices and runs the orchestrator. That emits the rules per harness (the AGENTS.md floor plus a generator, with the owned Codex emitter as a wired fallback), personalizes every token, and stages it all so your existing files are untouched until the merge.
-3. The **lifecycle engine** merges the staged result into any files you already own (an existing AGENTS.md, settings.json, or config.toml is merged, never overwritten), records everything in an out-of-band install-state record, and writes in a crash-safe order so an interrupted install is resumable or cleanly rolled back. Boundaries are tracked by content, not by in-file markers, so this does not depend on any harness's comment behavior. A verification gate then checks only the files conduct-platform installed; if it fails, the install rolls back.
+3. The **lifecycle engine** merges the staged result into any files you already own (an existing AGENTS.md, settings.json, or config.toml is merged, never overwritten; a file that cannot be parsed is left byte-for-byte untouched and reported, never treated as empty), records everything in an out-of-band install-state record, and writes in a crash-safe order so an interrupted install is resumable or cleanly rolled back. Boundaries are tracked by content, not by in-file markers, so this does not depend on any harness's comment behavior. A verification gate then checks only the files conduct-platform installed; if it fails, the install rolls back through a real backup. Conflicts survive in the record with their direction and a named repair path, uninstall and rollback write per-operation backups with a printed restore command, a corrupt install state refuses every verb before anything is written, scripts get honest exit codes (success, gate failure, usage, completed-with-conflicts, refused), and a `doctor` verb re-verifies any install later, including live MCP handshakes, changing nothing.
 4. A guided first run walks you through one real research, then plan, then implement loop. The plan is validated by three loops: ralph ("will this work"), PFD ("will this make sense"), and the QA pipeline ("will this build"). It ends by writing your first session snapshot and wiki page with you.
 
 ## Cross-platform support
 
-Every flagship LLM is in scope, reached through whatever harness drives it (Claude Code, Codex, Antigravity, Cursor, Cline, opencode, and more, plus local models). The only per-platform variation is graceful feature degradation (a hook-capable harness gets a native SessionStart hook; the rest get an AGENTS.md banner reminder) and an honest verification-confidence stamp per target. See `docs/` for the coverage matrix.
+Every flagship LLM is in scope, reached through whatever harness drives it (Claude Code, Codex, Antigravity, Cursor, Cline, opencode, and more, plus local models). The only per-platform variation is graceful feature degradation (a hook-capable harness gets a native SessionStart hook; the rest get an AGENTS.md banner reminder) and an honest verification-confidence stamp per target. See [docs/coverage.md](docs/coverage.md) for the per-harness matrix and what each stamp has actually earned.
 
 ## Status
 
-Pre-release. Built and verified cross-OS (Windows, macOS, Linux CI green): the lifecycle and state engine, the emission layer with a wired owned fallback, the dependency manifest and the companion-tool offer, the full rule corpus from conduct, the onboarding layer, the close-out protocol, and the orchestrator and CLI that compose the whole install (runtime-verified on Claude Code). Pending: non-Claude runtime verification by the first user, and an automated one-way promote sync from the maintainer's workspace (the manual workflow is documented in [MAINTAINING.md](MAINTAINING.md)).
+Pre-release. Built and verified cross-OS (Windows, macOS, Linux CI green): the lifecycle and state engine (standing conflicts, refusals, backups, doctor), the emission layer with a wired owned fallback, the dependency manifest with provenance and the companion-tool offer, the install profiles (personal, proven byte-identical by a committed snapshot; enterprise conduct, end-to-end at the real CLI), the full rule corpus from conduct, the onboarding layer including the compliance interview, the close-out protocol, and the orchestrator and CLI that compose the whole install (runtime-verified on Claude Code, SessionStart hook firing included). Pending: non-Claude runtime verification by the first user, and an automated one-way promote sync from the maintainer's workspace (the manual workflow is documented in [MAINTAINING.md](MAINTAINING.md)).
 
 ## License
 
