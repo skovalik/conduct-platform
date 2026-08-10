@@ -31,7 +31,7 @@ Exit codes (checked in this order: refusal, gate, conflicts):
 | `0` | Success. |
 | `1` | The verification gate failed. For install-shaped verbs the install was rolled back; for `doctor` it means failing checks were found and nothing was changed. |
 | `2` | Usage or input error (bad verb, unreadable input JSON, missing `committedAt`). |
-| `3` | Completed, but one or more artifacts were skipped over a conflict (a user-edited region, an unparseable or diverged file). The paths are in `op.conflicts`; the skipped artifacts carry a standing-conflict flag in the record and doctor names the repair per direction. |
+| `3` | Completed, but one or more artifacts were skipped over a conflict (a user-edited region, an unparseable or diverged file). The paths are in `op.conflicts`; the skipped artifacts carry a standing-conflict flag in the record. For `doctor`, code 3 means standing conflicts exist and are named with their repair per direction, while its verified checks passed. |
 | `4` | Refused: nothing was written (for example a corrupt install state). The reason is in `errors`; a refusal short-circuits before staging, so it never carries a real gate result. |
 
 ## The input JSON
