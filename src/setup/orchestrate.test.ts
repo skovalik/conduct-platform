@@ -395,7 +395,7 @@ test("a failed verification gate rolls back through a real backup, not a bare {}
   assert.equal(
     report.verify?.allPass,
     false,
-    "gate fails on the unfilled token: " + JSON.stringify(report.verify?.checks),
+    "gate fails on the unfilled token; checks were " + JSON.stringify(report.verify?.checks),
   );
   assert.ok(
     report.notes.some((n) => /verification gate failed; rolled back/.test(n)),
