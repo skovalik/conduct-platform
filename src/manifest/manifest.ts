@@ -182,6 +182,53 @@ export const MANIFEST: DepEntry[] = [
   },
 ];
 
+// Provenance: who authored each companion, where it lives, and under what
+// license. One reviewable table (rather than fifteen inline fields) because the
+// enterprise profile's gating decisions hang on exactly this data: third-party
+// entries are blocked-pending-approval unless the org's cleared list names
+// them. Licenses were verified against each repository (the Anthropic plugins
+// publish no license file, which is WHY they can never be vendored and stay
+// plugin-with-consent). Display names stay unprefixed; the true source appears
+// here and on the disclosure sheet, where accuracy matters.
+export type ProvenanceOrigin = "first-party" | "anthropic" | "third-party";
+export interface Provenance {
+  origin: ProvenanceOrigin;
+  author: string;
+  source: string;
+  license: string;
+}
+
+export const PROVENANCE: Record<string, Provenance> = {
+  "operating-rules": { origin: "first-party", author: "the conduct maintainer", source: "this repository", license: "MIT" },
+  "memory-scaffold": { origin: "first-party", author: "the conduct maintainer", source: "this repository", license: "MIT" },
+  "deep-research": { origin: "first-party", author: "the conduct maintainer", source: "this repository", license: "MIT" },
+  recall: { origin: "first-party", author: "the conduct maintainer", source: "github.com/skovalik (maintainer's repositories)", license: "MIT" },
+  "prose-scrub": { origin: "first-party", author: "the conduct maintainer", source: "github.com/skovalik (maintainer's repositories)", license: "MIT" },
+  voice: { origin: "first-party", author: "the conduct maintainer", source: "github.com/skovalik (maintainer's repositories)", license: "MIT" },
+  pfd: { origin: "first-party", author: "the conduct maintainer", source: "github.com/skovalik/perception-first-design", license: "MIT" },
+  loop: { origin: "anthropic", author: "Anthropic", source: "github.com/anthropics/claude-code (plugin)", license: "none published" },
+  "code-review": { origin: "anthropic", author: "Anthropic", source: "github.com/anthropics/claude-code (plugin)", license: "none published" },
+  "feature-dev": { origin: "anthropic", author: "Anthropic", source: "github.com/anthropics/claude-code (plugin)", license: "none published" },
+  beads: { origin: "third-party", author: "steveyegge", source: "github.com/steveyegge/beads", license: "MIT" },
+  serena: { origin: "third-party", author: "oraios", source: "github.com/oraios/serena", license: "MIT" },
+  context7: { origin: "third-party", author: "upstash", source: "github.com/upstash/context7", license: "MIT" },
+  superpowers: { origin: "third-party", author: "obra", source: "github.com/obra/superpowers", license: "MIT" },
+  impeccable: { origin: "third-party", author: "pbakaus", source: "github.com/pbakaus/impeccable", license: "Apache-2.0" },
+};
+
+// Fail closed: an entry missing from the table reads as third-party, so a
+// future manifest addition that forgets its provenance is gated, not waved in.
+export function provenanceOf(name: string): Provenance {
+  return (
+    PROVENANCE[name] ?? {
+      origin: "third-party",
+      author: "unknown",
+      source: "unknown",
+      license: "unknown",
+    }
+  );
+}
+
 export function byTier(tier: DepTier): DepEntry[] {
   return MANIFEST.filter((e) => e.tier === tier);
 }

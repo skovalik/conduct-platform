@@ -6,11 +6,11 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { payloadFromEmitted, corpusArtifacts, buildToolOffers, effectiveMcpServers } from "./installer.ts";
+import { payloadFromEmitted, corpusArtifacts, buildToolOffers, effectiveMcpServers, readClearedTools } from "./installer.ts";
 import { detect } from "../manifest/detect.ts";
 import { MANIFEST } from "../manifest/manifest.ts";
 
@@ -83,12 +83,54 @@ test("buildToolOffers classifies builtin/wire/offer-install and reflects detect(
 
 test("effectiveMcpServers keeps core servers and adds only accepted optional ones", () => {
   const core = { recall: { command: "recall" }, context7: { command: "npx", args: ["-y", "x"] } };
-  const eff = effectiveMcpServers(core, ["serena"]);
+  const { servers: eff, blocked } = effectiveMcpServers(core, ["serena"]);
   assert.ok(eff["recall"], "core recall kept");
   assert.ok(eff["context7"], "core context7 kept");
   assert.ok(eff["serena"], "accepted serena added");
   assert.equal(eff["voice"], undefined, "non-accepted voice excluded");
   assert.equal(eff["recall"]!.type, "stdio");
+  assert.equal(blocked.length, 0, "personal profile blocks nothing");
+});
+
+// --- enterprise arc commit 3: provenance gates the offers and the WHOLE mcp set ---
+
+test("enterprise offers: third-party blocked pending approval; cleared list unblocks; first-party flows", () => {
+  const offers = buildToolOffers(["core", "recommended"], { profile: "enterprise", clearedTools: ["serena"] });
+  const by = (n: string) => offers.find((o) => o.name === n)!;
+  assert.equal(by("beads").action, "blocked-pending-approval", "third-party blocked");
+  assert.equal(by("impeccable").action, "blocked-pending-approval");
+  assert.equal(by("context7").action, "blocked-pending-approval", "core-canonical third-party is still gated at the offer");
+  assert.notEqual(by("serena").action, "blocked-pending-approval", "cleared tool unblocked");
+  assert.notEqual(by("recall").action, "blocked-pending-approval", "first-party flows");
+  assert.notEqual(by("loop").action, "blocked-pending-approval", "anthropic tier flows");
+  assert.ok(by("beads").hint.includes("cleared-tools.json"), "the unblock path is named");
+  assert.equal(by("beads").provenance.origin, "third-party", "provenance rides the offer");
+});
+
+test("enterprise mcp gating covers the CORE set, not only accepted extras", () => {
+  const core = { recall: { command: "recall" }, context7: { command: "npx", args: ["-y", "x"] } };
+  const gated = effectiveMcpServers(core, ["serena", "voice"], {
+    profile: "enterprise",
+    clearedTools: ["serena"],
+  });
+  assert.ok(gated.servers["recall"], "first-party core stays");
+  assert.equal(gated.servers["context7"], undefined, "third-party CORE server excluded");
+  assert.ok(gated.servers["serena"], "cleared accepted server stays");
+  assert.ok(gated.servers["voice"], "first-party accepted stays");
+  assert.deepEqual(gated.blocked, ["context7"], "exclusion is reported");
+});
+
+test("readClearedTools fails closed: absent is empty, unparseable is empty with a note", () => {
+  const root = mkdtempSync(join(tmpdir(), "cp-cleared-"));
+  assert.deepEqual(readClearedTools(root), { names: [] }, "absent = nothing cleared");
+  const dir = join(root, ".conduct-platform");
+  writeFileSync(join(root, "x"), "", "utf8"); // ensure root exists on all platforms
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "cleared-tools.json"), '{"clearedTools": [,]}', "utf8");
+  const broken = readClearedTools(root);
+  assert.deepEqual(broken.names, [], "unparseable = nothing cleared");
+  assert.ok(broken.note && /fail closed/i.test(broken.note), "the failure is named");
+  rmSync(root, { recursive: true, force: true });
 });
 
 test("corpusArtifacts maps a memory corpus dir to memory/ markdown artifacts", () => {

@@ -818,3 +818,41 @@ test("personal install carries no enterprise content, and the gate asserts the a
   assert.ok(check.pass, "absence asserted: " + check.detail);
   rmSync(dest, { recursive: true, force: true });
 });
+
+test("enterprise install: core third-party MCP excluded from the emitted set; cleared file scaffolded; survives uninstall", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: ENTERPRISE_TOKENS,
+    tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16",
+    packageRoot: REPO, statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+    profile: "enterprise" as const,
+  };
+  const r = runSetup(base);
+  assert.ok(r.verify?.allPass, "enterprise install green");
+  assert.ok(
+    r.notes.some((n) => /excluded pending org approval: context7/.test(n)),
+    "core context7 exclusion reported: " + JSON.stringify(r.notes),
+  );
+  const cleared = join(dest, ".conduct-platform", "cleared-tools.json");
+  assert.ok(existsSync(cleared), "cleared-tools.json scaffolded");
+  runVerb("uninstall", base);
+  assert.ok(existsSync(cleared), "the org approval record survives uninstall");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("enterprise install: an accepted-but-blocked tool refuses pre-staging with exit 4", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const r = runSetup({
+    root: dest, scope: "project", harness: "claude", tokenMap: ENTERPRISE_TOKENS,
+    tiers: ["core", "recommended"], acceptedTools: ["superpowers"], committedAt: "2026-06-16",
+    packageRoot: REPO, statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+    profile: "enterprise",
+  });
+  assert.ok(r.errors.length > 0, "refused: " + JSON.stringify(r.errors));
+  assert.ok(/superpowers/.test(r.errors[0]!), "the blocked tool is named");
+  assert.equal(exitCodeFor(r), 4, "refusal exit code");
+  assert.ok(!existsSync(join(dest, "AGENTS.md")), "nothing written");
+  rmSync(dest, { recursive: true, force: true });
+});

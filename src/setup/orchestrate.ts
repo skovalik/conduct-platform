@@ -37,8 +37,10 @@ import {
   payloadFromEmitted,
   corpusArtifacts,
   scaffoldArtifacts,
+  readClearedTools,
   type ToolOffer,
 } from "../install/installer.ts";
+import { provenanceOf } from "../manifest/manifest.ts";
 import {
   install as lifecycleInstall,
   uninstall as lifecycleUninstall,
@@ -187,7 +189,28 @@ export function runSetup(input: SetupInput): SetupReport {
   const accepted = input.acceptedTools ?? [];
   const dest = input.root;
   const notes: string[] = [];
-  const offers = buildToolOffers(input.tiers);
+
+  // Enterprise gating inputs, resolved before ANYTHING runs: the cleared list
+  // is fail-closed (absent = nothing cleared; unparseable = nothing cleared,
+  // with the note surfaced), and an ACCEPTED tool that is blocked refuses the
+  // whole run pre-staging, because consent to a tool the org has not approved
+  // is a contradiction the install must not paper over.
+  const clearedRead = profile === "enterprise" ? readClearedTools(dest) : { names: [] };
+  if (clearedRead.note) notes.push(clearedRead.note);
+  if (profile === "enterprise") {
+    const blockedAccepted = accepted.filter(
+      (n) => provenanceOf(n).origin === "third-party" && !clearedRead.names.includes(n),
+    );
+    if (blockedAccepted.length > 0) {
+      return refuse(
+        "install",
+        `accepted tool(s) are blocked in the enterprise profile pending org approval: ` +
+          `${blockedAccepted.join(", ")}. Add them to .conduct-platform/cleared-tools.json ` +
+          `after approval, or remove them from acceptedTools.`,
+      );
+    }
+  }
+  const offers = buildToolOffers(input.tiers, { profile, clearedTools: clearedRead.names });
 
   const staging = mkdtempSync(join(tmpdir(), "cp-staging-"));
   let hookIntent: { destCfgPath: string; confidence: string } | undefined;
@@ -211,12 +234,23 @@ export function runSetup(input: SetupInput): SetupReport {
       }
     }
 
-    // 2. effective MCP set (core + accepted optional) -> staged mcp.json
+    // 2. effective MCP set (core + accepted optional) -> staged mcp.json.
+    // Enterprise gates the WHOLE set, core included (the core carries a
+    // third-party server; gating only the extras would wave it through).
     const core = readCanonical(join(staging, ".rulesync")).mcpServers;
-    const eff = effectiveMcpServers(core, accepted);
+    const eff = effectiveMcpServers(core, accepted, {
+      profile,
+      clearedTools: clearedRead.names,
+    });
+    if (eff.blocked.length > 0) {
+      notes.push(
+        `enterprise: MCP server(s) excluded pending org approval: ${eff.blocked.join(", ")} ` +
+          `(third-party, not on the cleared list).`,
+      );
+    }
     writeFileSync(
       join(staging, ".rulesync", "mcp.json"),
-      JSON.stringify({ mcpServers: eff }, null, 2) + "\n",
+      JSON.stringify({ mcpServers: eff.servers }, null, 2) + "\n",
       "utf8",
     );
 
@@ -383,6 +417,30 @@ export function runSetup(input: SetupInput): SetupReport {
       );
       notes.push("verification gate failed; rolled back the install (nothing verified left behind).");
       notes.push(...rb.notes);
+    }
+
+    // Enterprise: scaffold the cleared-tools file once, on a successful
+    // install, written DIRECTLY (never a lifecycle artifact): it is the org's
+    // approval record, user-maintained, and it survives uninstall by design.
+    if (profile === "enterprise" && verify.allPass && op.record) {
+      const clearedPath = join(dest, ".conduct-platform", "cleared-tools.json");
+      if (!existsSync(clearedPath)) {
+        mkdirSync(dirname(clearedPath), { recursive: true });
+        writeFileSync(
+          clearedPath,
+          JSON.stringify(
+            {
+              _readme:
+                "Org-approved companion tools for the enterprise conduct profile. Each entry unblocks one tool by manifest name. This file is yours: conduct-platform scaffolds it once and never edits or removes it.",
+              clearedTools: [],
+            },
+            null,
+            2,
+          ) + "\n",
+          "utf8",
+        );
+        notes.push("enterprise: cleared-tools.json scaffolded (empty; org approvals go here).");
+      }
     }
 
     return {
@@ -582,7 +640,10 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
     case "rules":
       return {
         verb,
-        offers: buildToolOffers(input.tiers),
+        offers: buildToolOffers(input.tiers, {
+          profile: input.profile ?? "personal",
+          clearedTools: readClearedTools(input.root).names,
+        }),
         usedFallback: false,
         onboarding: onboarding(),
         notes: ["rules re-asserted into the session (no file changes)"],

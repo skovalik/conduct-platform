@@ -8,7 +8,13 @@ import { readFileSync, readdirSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { detect, detectPackageManagers } from "../manifest/detect.ts";
-import { MANIFEST, type DepTier, type InstallMethod } from "../manifest/manifest.ts";
+import {
+  MANIFEST,
+  provenanceOf,
+  type DepTier,
+  type InstallMethod,
+  type Provenance,
+} from "../manifest/manifest.ts";
 import { formatFor } from "../emit/generate.ts";
 import type { PayloadArtifact } from "../lifecycle/lifecycle.ts";
 import type { Json } from "../lifecycle/merge/deep-merge.ts";
@@ -117,8 +123,37 @@ export interface ToolOffer {
   hint: string;
   detected: boolean; // all prereqs present
   missingPrereqs: string[];
-  action: "builtin" | "wire" | "offer-install";
+  action: "builtin" | "wire" | "offer-install" | "blocked-pending-approval";
   packageManagers?: string[]; // package/plugin methods: what is available on this OS
+  provenance: Provenance; // who authored it; drives the enterprise gate and the disclosure sheet
+}
+
+// The org-approved unblock list for the enterprise profile, user-maintained at
+// <root>/.conduct-platform/cleared-tools.json. Fail closed on every edge:
+// absent = nothing cleared; unparseable = nothing cleared, with a note the
+// caller surfaces (a broken approvals file must gate, not wave through).
+export interface ClearedTools {
+  names: string[];
+  note?: string;
+}
+
+export function readClearedTools(root: string): ClearedTools {
+  const path = join(root, ".conduct-platform", "cleared-tools.json");
+  if (!existsSync(path)) return { names: [] };
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as {
+      clearedTools?: Array<{ name?: string }>;
+    };
+    const names = (parsed.clearedTools ?? [])
+      .map((e) => e?.name)
+      .filter((n): n is string => typeof n === "string" && n.length > 0);
+    return { names };
+  } catch {
+    return {
+      names: [],
+      note: `cleared-tools.json at ${path} could not be parsed; treating NOTHING as cleared (fail closed). Fix the file to unblock approved tools.`,
+    };
+  }
 }
 
 // The per-tool offer setup presents. For each manifest entry in the chosen tiers:
@@ -127,15 +162,32 @@ export interface ToolOffer {
 // consent); offer-install = external, shown with an honest hint to
 // install-with-consent or skip-with-instructions. Setup never auto-installs an
 // external tool. Pure over detect(), so it is testable without side effects.
-export function buildToolOffers(tiers: DepTier[]): ToolOffer[] {
+export interface OfferOptions {
+  profile?: "personal" | "enterprise";
+  clearedTools?: string[]; // names the org approved (enterprise profile)
+}
+
+export function buildToolOffers(tiers: DepTier[], opts: OfferOptions = {}): ToolOffer[] {
   const pms = detectPackageManagers().available;
+  const enterprise = opts.profile === "enterprise";
+  const cleared = new Set(opts.clearedTools ?? []);
   const offers: ToolOffer[] = [];
   for (const e of MANIFEST) {
     if (!tiers.includes(e.tier)) continue;
     const d = detect(e.prereq);
     const detected = d.missing.length === 0;
+    const provenance = provenanceOf(e.name);
     let action: ToolOffer["action"];
-    if (e.install.method === "builtin") action = "builtin";
+    let hint = e.install.hint;
+    // The enterprise gate runs FIRST: a blocked third-party entry never reaches
+    // the wire/offer arms, so nothing downstream can install or fetch it.
+    if (enterprise && provenance.origin === "third-party" && !cleared.has(e.name)) {
+      action = "blocked-pending-approval";
+      hint =
+        `Not authored by the conduct maintainer (${provenance.author}, ${provenance.source}). ` +
+        `In the enterprise profile it needs your organization's approval: add it to ` +
+        `.conduct-platform/cleared-tools.json to unblock.`;
+    } else if (e.install.method === "builtin") action = "builtin";
     else if (e.install.method === "mcp" && detected) action = "wire";
     else action = "offer-install";
     const offer: ToolOffer = {
@@ -143,10 +195,11 @@ export function buildToolOffers(tiers: DepTier[]): ToolOffer[] {
       tier: e.tier,
       method: e.install.method,
       summary: e.summary,
-      hint: e.install.hint,
+      hint,
       detected,
       missingPrereqs: d.missing,
       action,
+      provenance,
     };
     if (e.install.method === "package" || e.install.method === "plugin") {
       offer.packageManagers = pms;
@@ -168,18 +221,37 @@ export interface McpServerConfig {
 // their manifest `mcp` field. The orchestrator writes this into the staged
 // mcp.json before emission, so accepted servers flow through the normal
 // per-harness emission path (no second MCP code path).
+//
+// Enterprise profile: the gate applies to the WHOLE set, core included. The
+// canonical core carries a third-party server (context7), and gating only the
+// accepted extras would wave the core one through: the exact bypass the
+// enterprise review found. An unknown name fails closed as third-party.
 export function effectiveMcpServers(
   core: Record<string, { type?: string; command: string; args?: string[]; env?: Record<string, string> }>,
   acceptedMcpTools: string[],
-): Record<string, McpServerConfig> {
+  opts: OfferOptions = {},
+): { servers: Record<string, McpServerConfig>; blocked: string[] } {
+  const enterprise = opts.profile === "enterprise";
+  const cleared = new Set(opts.clearedTools ?? []);
+  const isBlocked = (name: string): boolean =>
+    enterprise && provenanceOf(name).origin === "third-party" && !cleared.has(name);
   const out: Record<string, McpServerConfig> = {};
+  const blocked: string[] = [];
   for (const [name, s] of Object.entries(core)) {
+    if (isBlocked(name)) {
+      blocked.push(name);
+      continue;
+    }
     out[name] = { type: s.type ?? "stdio", command: s.command, args: s.args ?? [], env: s.env ?? {} };
   }
   for (const e of MANIFEST) {
     if (e.install.method !== "mcp" || !e.mcp) continue;
     if (!acceptedMcpTools.includes(e.name)) continue;
+    if (isBlocked(e.name)) {
+      if (!blocked.includes(e.name)) blocked.push(e.name);
+      continue;
+    }
     out[e.name] = { type: "stdio", command: e.mcp.command, args: e.mcp.args, env: {} };
   }
-  return out;
+  return { servers: out, blocked };
 }
