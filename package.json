@@ -1,6 +1,6 @@
 {
   "name": "conduct-platform",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "description": "Clone one opinionated agent workspace across every flagship LLM harness, on any OS.",
   "type": "module",
