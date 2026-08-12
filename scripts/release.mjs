@@ -14,7 +14,17 @@ const dryRun = process.argv.includes("--dry-run");
 function git(args) {
   return execFileSync("git", args, { encoding: "utf8" }).trim();
 }
+// npm is a .cmd shim on Windows: bare "npm" is ENOENT and "npm.cmd" is EINVAL,
+// because Node refuses to execFile a .cmd without a shell. Same shim class as
+// the npx bug in src/emit/generate.ts, and the same fix it landed: pass the
+// whole command as ONE shell string rather than an args array with shell:true
+// (which concatenates args unescaped, Node DEP0190). The args here are fixed
+// literals, never user input or paths.
 function run(cmd, args) {
+  if (process.platform === "win32" && cmd === "npm") {
+    execFileSync(["npm.cmd", ...args].join(" "), { stdio: "inherit", shell: true });
+    return;
+  }
   execFileSync(cmd, args, { stdio: "inherit" });
 }
 
