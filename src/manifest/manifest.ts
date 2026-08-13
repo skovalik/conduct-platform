@@ -209,7 +209,7 @@ export const PROVENANCE: Record<string, Provenance> = {
   loop: { origin: "anthropic", author: "Anthropic", source: "github.com/anthropics/claude-code (plugin)", license: "none published" },
   "code-review": { origin: "anthropic", author: "Anthropic", source: "github.com/anthropics/claude-code (plugin)", license: "none published" },
   "feature-dev": { origin: "anthropic", author: "Anthropic", source: "github.com/anthropics/claude-code (plugin)", license: "none published" },
-  beads: { origin: "third-party", author: "steveyegge", source: "github.com/steveyegge/beads", license: "MIT" },
+  beads: { origin: "third-party", author: "steveyegge", source: "github.com/gastownhall/beads", license: "MIT" },
   serena: { origin: "third-party", author: "oraios", source: "github.com/oraios/serena", license: "MIT" },
   context7: { origin: "third-party", author: "upstash", source: "github.com/upstash/context7", license: "MIT" },
   superpowers: { origin: "third-party", author: "obra", source: "github.com/obra/superpowers", license: "MIT" },

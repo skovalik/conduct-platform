@@ -27,7 +27,7 @@ conduct-platform offers other people's tools with consent, never fetching anythi
 **Suggested first (core):**
 
 - **[recall](https://github.com/skovalik/aurochs-recall)** - cross-session memory: a searchable record of past work.
-- **[beads](https://github.com/steveyegge/beads)** - a git-committed issue tracker for ready and in-progress work across sessions.
+- **[beads](https://github.com/gastownhall/beads)** - a git-committed issue tracker for ready and in-progress work across sessions.
 - **[loop](https://github.com/anthropics/claude-code/tree/main/plugins/ralph-wiggum)** - run a task or check on a recurring interval.
 - **[prose-scrub](https://github.com/skovalik/aurochs-llm-scrub)** - strip LLM tells from copy before publishing.
 
