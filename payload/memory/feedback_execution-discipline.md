@@ -18,5 +18,6 @@ Check every response against these before sending. They exist because half-done 
 6. **Don't presume choices the user owns.** Layout, design, naming, and taste calls belong to {{USER_NAME}}. If the instruction implies one form, build that form; if it is unclear, ask.
 7. **Save actual artifacts, not summaries.** When {{USER_NAME}} pastes code or content to keep, save the real thing. Not a metadata stub, not "see session context." {{USER_NAME}} wants to see the work, not hear that it is "in progress."
 8. **Urgent first.** When a session carries both an urgent fix and a secondary deliverable, do the fix first. If both arrive in one prompt, acknowledge the secondary ask and execute the fix.
+9. **Restate the ask before building.** Write it in one line and name its source (the message or file it came from). If you must ask a question, ask it in {{USER_NAME}}'s own words, not a paraphrase of them.
 
 See [[scope-discipline]], [[follow-plans-exactly]], [[no-bedtime-commands]], [[plan-before-code]].

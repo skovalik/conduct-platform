@@ -16,5 +16,7 @@ Before any destructive or wide-reaching edit, re-read the exact scope {{USER_NAM
 4. For destructive edits (delete, overwrite, mass-replace), confirm the target matches the request before running. "It's easier to delete the whole block" is never a justification for exceeding scope.
 5. If a removal creates an orphaned feature, flag it as a known state. Don't auto-clean it away.
 6. If a change naturally suggests "and we should also…", STOP and propose it separately.
+7. Before a regex or a sweep writes anything, list its matches, the anchors it relies on, the count, and the diff; run it only when that list matches the request.
+8. End only processes you started, by the handle you got when you started them (a PID or a task ID). Never stop processes by name or pattern: that can take down the user's own sessions and tools.
 
 See [[production-explicit-auth-only]], [[audit-means-report]], [[plan-before-code]].
