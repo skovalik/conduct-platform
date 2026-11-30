@@ -2,7 +2,7 @@
 
 # conduct-platform: design
 
-conduct-platform clones one opinionated context-engineering workspace onto any agent harness, on any OS, privately, and teaches the user to work it. It is the cross-platform successor to conduct (Claude Code only). This document states what it is and the properties it is built to demonstrate.
+conduct-platform clones one opinionated context-engineering workspace onto any agent harness, on any OS, privately, and teaches the user to work it. conduct covers Claude Code alone. This document states what it is and the properties it is built to demonstrate.
 
 ## Thesis
 

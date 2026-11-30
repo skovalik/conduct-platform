@@ -2,13 +2,13 @@
 
 # conduct-platform
 
-**conduct-platform is my AI coding workspace, calibrated over six months across many projects.** It turns a tool that vibes and vapors into one that gives you the output you actually came for, through prompt engineering, context engineering, and orchestration (plan, QA, polish), wired into one setup and portable to any AI coding tool.
+**conduct-platform is my AI coding workspace, calibrated since the beginning of 2026 across many projects.** It turns a tool that vibes and vapors into one that gives you the output you actually came for, through prompt engineering, context engineering, and orchestration (plan, QA, polish), wired into one setup and portable to any AI coding tool.
 
 Under it: operating rules that make the model plan before it codes and verify before it claims done, and layered memory so context survives between sessions, generated into each tool's native format. You start from a calibrated workspace instead of a blank prompt.
 
 Setup does more than drop files in. It ends with a guided first run through one real research, plan, and implement loop, so you can work this way from day one. Done means you can run it yourself, not that the files landed.
 
-It is the cross-platform successor to [conduct](https://github.com/skovalik/conduct), which does the same for Claude Code alone.
+[conduct](https://github.com/skovalik/conduct) does the same for Claude Code alone.
 
 ## What you get
 
