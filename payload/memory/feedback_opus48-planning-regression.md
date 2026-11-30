@@ -23,8 +23,8 @@ Same family as [[opus46-instruction-regression]] (executes instead of planning),
 2. **Verify the foundation BEFORE designing.** Read existing plans/specs/canonical artifacts exhaustively. Write a **Verified Foundation** section: confirmed facts WITH citations; assumptions LABELED unverified. A wrong assumption baked into line 1 is exactly what later review *cannot* catch. It gets polished, not caught.
 3. **Write the plan as a doc** in your plans directory (`YYYY-MM-DD-topic.md`). Format bar: goal + trigger, the map, numbered steps with honest effort ranges, copy-paste templates, pre-empted critiques, a measurement table with kill-triggers, failure modes, and a minimum-viable tier.
 4. **Multi-pass review.** Iterate the plan through distinct lenses (accuracy → completeness → sharpness → sequencing → falsifiability → adversarial → effort-honesty). Run a fabricated-number sweep **every pass**.
-5. **Independent QA pass.** Fresh-context adversarial lenses catch what self-review structurally misses ([[independent-qa-pass]]).
-6. **Confidence gate.** Aggregate confidence high AND all BLOCKERs cleared BEFORE execution. The multi-agent QA *is* the review.
+5. **Independent QA pass.** One fresh-context reviewer by default catches what self-review structurally misses; more lenses only for a large or high-stakes plan, after a cost line and {{USER_NAME}}'s yes ([[independent-qa-pass]], [[cost-gate-before-fleet]]).
+6. **Confidence gate.** Aggregate confidence high AND all BLOCKERs cleared BEFORE execution. The independent QA pass *is* the review.
 7. **Execute** exactly to plan; verify at RUNTIME not by reading ([[verify-runtime-not-code-reading]]); present changes before anything live; save real artifacts.
 
 ## Corrective protocol (apply every planning session)

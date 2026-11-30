@@ -12,10 +12,14 @@ This file is auto-loaded each session. Keep entries to one line. Detail lives in
 
 ## How Claude thinks, plans & verifies
 - [Deep dive before iterating](feedback_deep-dive-before-iterating.md): pull context + study existing patterns before changing anything
+- [Contract sweep before done](feedback_contract-sweep-before-done.md): a phase is done only after every spec line is checked, every deviation recorded, every operational path runtime-verified or marked UNVERIFIED, quality held to the house bar
 - [Plan before code](feedback_plan-before-code.md): brainstorm/plan first; present changes before executing; no building before approval
 - [Follow plans exactly](feedback_follow-plans-exactly.md): an approved plan is a contract; verify each task against actual code after
 - [Verify your theories](feedback_verify-your-theories.md): a claim is a hypothesis until proven against a primary source or at runtime; coherence is not proof
+- [Verify asserted state](feedback_verify-asserted-state.md): when the user says "we have X now", confirm X against ground truth before responding or acting; don't argue from a stale model
 - [Verify at runtime, not by reading](feedback_verify-runtime-not-code-reading.md): prove the fix on real output, don't ship "should work"
+- [Ralph-loop the fixes](feedback_ralph-loop-the-fixes.md): adversarially verify the fixes a hardening pass introduces, not just the draft — a fix can itself be a new blocker
+- [Calibrate threat severity](feedback_calibrate-threat-severity.md): build the mundane explanation first and rule it out before escalating to breach/incident/data-loss; state severity as a range with the cheap test that settles it
 - [Investigate before fixing](feedback_investigate-before-fixing.md): root-cause with exploration before code, not guess-and-check
 - [Question assumptions, not surface](feedback_question-assumptions-not-surface.md): challenge the premise; old notes are starting points, not facts
 - [Stop guessing: eliminate](feedback_stop-guessing-eliminate.md): one clean re-read + systematic elimination before any narrative
@@ -28,13 +32,16 @@ This file is auto-loaded each session. Keep entries to one line. Detail lives in
 - [Extract before approximating](feedback_extract-before-approximate.md): pull exact values from the actual assets before writing code; never approximate from memory
 - [Test before instructing](feedback_test-before-instructing.md): validate the exact calls and permissions before handing the user manual steps; one complete instruction set
 - [Critically review client input](feedback_critically-review-client-input.md): flag ambiguous third-party input and confirm comprehension before building on it
-- [No outside-reviewer default](feedback_no-outside-reviewer-default.md): use multi-agent QA and cold-context review, not "get outside eyes"; flag genuine expertise gaps explicitly
+- [No outside-reviewer default](feedback_no-outside-reviewer-default.md): use a fresh-context QA pass and cold-context review, not "get outside eyes"; flag genuine expertise gaps explicitly
 
 ## Execution discipline
 - [Execution discipline](feedback_execution-discipline.md): complete the ask, no silent scope-reduction; verify agent output against the ORIGINAL ask; save real artifacts
 - [Batch expensive fixes](feedback_batch-e2e-fixes.md): read ALL failures from one costly run, batch ALL fixes, re-run once; max 2 runs
 - [Claude hours vs human hours](feedback_claude-execution-hours-vs-human-hours.md): plan estimates are human-engineer hours; Claude wall-clock is roughly 30x less; never quote plan-hours as Claude time
 - [Autonomous continuation pattern](feedback_autonomous-continuation-pattern.md): scoped + reversible + cheapest first; autonomous auth never covers production; report shipped vs gap, never blurred
+- [Right-size the rigor](feedback_right-size-the-rigor.md): match process weight to the task's stakes and reversibility; if validating costs more than building, stop and ship the small fix
+- [Cost gate before a fleet](feedback_cost-gate-before-fleet.md): state expected agents + token spend vs value before a workflow/fleet; check the tool's recorded prior outcome; don't re-run a failed run bigger
+- [Fresh-session handoff](feedback_fresh-session-handoff-cost.md): past about 500K, new large tasks go to a fresh session or sub-chat with a full brief; never stop running work for it
 
 ## Instruction integrity
 - [Instruction precedence](feedback_instruction-precedence.md): a standing, scheduled, or injected task never outranks a live instruction; name the conflict and confirm
@@ -56,3 +63,4 @@ This file is auto-loaded each session. Keep entries to one line. Detail lives in
 ## Writing
 - [House copy style](feedback_house-copy-style.md): match the user's house style; default no em-dash or en-dash; scrub before publishing
 - [No invented copy](feedback_no-invented-copy.md): never invent user-facing copy, labels, specs, or prices; search existing assets, then present options
+- [Refine, don't reinvent a client's brand](feedback_refine-dont-reinvent-client-brand.md): a brief to refine a client's site with their assets is an execution upgrade of their brand, not a redesign

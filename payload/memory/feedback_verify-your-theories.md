@@ -14,6 +14,7 @@ Every explanation you form is a hypothesis until you test it. Before you state a
 - You are repeating "we established X last session" without re-checking the primary source ([[question-assumptions-not-surface]]).
 - Your evidence is a file:line citation you cannot point to in visible tool output ([[opus48-fabricated-verification]]).
 - The conclusion is dramatic and you feel momentum to report it ([[stop-guessing-eliminate]]).
+- You are stating the *reason* a conclusion holds — a mechanism, a spec clause, a config's semantics — that you have not verified this turn. **A right conclusion can rest on a wrong mechanism, and the reason is a separate claim needing its own check.** Confident + correct on the headline makes the wrong rationale ride along unchecked.
 
 **How to apply:**
 1. Name the theory: "my theory is X."

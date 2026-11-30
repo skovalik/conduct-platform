@@ -6,6 +6,8 @@ All notable changes to conduct-platform. The release helper (`scripts/release.mj
 
 ## Unreleased
 
+- The rule corpus is refreshed. Seven rule files are new (`feedback_calibrate-threat-severity`, `feedback_cost-gate-before-fleet`, `feedback_fresh-session-handoff-cost`, `feedback_ralph-loop-the-fixes`, `feedback_refine-dont-reinvent-client-brand`, `feedback_right-size-the-rigor` and `feedback_verify-asserted-state`), eight are updated (execution hours versus human hours, contract sweep before done, critically reviewing client input, the independent QA pass, no outside reviewer by default, the planning-regression watch, production explicit authorization, and verify your theories), and the memory index lists all of them. The operating rules are updated to match, and a `cold-reviewer` subagent ships with them: a fresh-context reviewer told to read and report, never to edit or run anything. A new test, `src/repo-hygiene.test.ts`, runs in CI with the rest of `npm test` on every platform: it scans every tracked and unignored text file for personal home paths, phone numbers, email addresses other than the package author's and reserved example domains, and ISO dates in the rule payload, and it fails closed if the file list is empty. The personal-install snapshot is refreshed to 47 files to cover the new and changed rules.
+
 ## 0.1.0
 
 First tagged release: the point at which the platform's first users can pin exactly what they are running. Everything below shipped into this version.

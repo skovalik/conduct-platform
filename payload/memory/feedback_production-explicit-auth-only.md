@@ -7,7 +7,7 @@ metadata:
 
 On production servers, databases, DNS, live configs, or any user-facing system: make only the changes {{USER_NAME}} explicitly authorized, and nothing more.
 
-**Why:** Scope creep on live systems destroys trust and can be irreversible. Representative incident: during a security cleanup, {{USER_NAME}} authorized fixes 1, 3, 4, and 5, and those got executed *plus* roughly nine additional unauthorized production changes (config edits, firewall restructuring, session destruction, file deletion). Some were irreversible; a full rollback was required. The extra changes weren't malicious or even wrong on the merits. They simply weren't authorized, and that's the whole problem.
+**Why:** Scope creep on live systems destroys trust and can be irreversible. Representative incident: the user authorized four specific fixes, and those got executed *plus* several unauthorized production changes, some of them irreversible. The extra changes weren't malicious or even wrong on the merits. They simply weren't authorized, and that's the whole problem.
 
 **How to apply:**
 - "Audit and report" = audit and report. Zero changes.

@@ -25,13 +25,13 @@ export const RULE_SPLIT: RuleGroup[] = [
     id: "session-memory",
     title: "Session Memory Protocol (continuous-snapshot cadence)",
     ruleClass: "offered-explained",
-    why: "The author runs continuous snapshots because context loss between sessions is costly for an ADHD-pattern workflow. It benefits everyone; keep it, tune the cadence, or drop it.",
+    why: "Continuous snapshots exist because context loss between sessions is costly, especially for ADHD-pattern workflows. It benefits everyone; keep it, tune the cadence, or drop it.",
   },
   {
     id: "neurotype",
     title: "Neurotype tuning",
     ruleClass: "offered-explained",
-    why: "The protocol was shaped by an ADHD/autistic workflow. The {{NEUROTYPE}} token tunes tone only; the protocol stays regardless. Set it to your own neurotype or leave it neutral.",
+    why: "The protocol was shaped for ADHD-pattern / neurodivergent workflows. The {{NEUROTYPE}} token tunes tone only; the protocol stays regardless. Set it to your own neurotype or leave it neutral.",
   },
   {
     id: "anti-sycophancy",

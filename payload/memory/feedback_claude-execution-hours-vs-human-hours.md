@@ -14,5 +14,3 @@ Hour estimates in plans and effort tables are HUMAN-ENGINEER hours. Claude-execu
 2. When {{USER_NAME}} says the estimates are wildly off, assume the error is in the magnitude of the discount; recalibrate down before re-quoting.
 3. When a deferral is justified by "calendar pressure" or "scope this down for the deadline," re-examine it under the recalibrated rate; the justification usually evaporates. Bring the work back into scope unless a substantive (non-calendar) reason remains.
 4. Plans' effort tables remain right for human planning. They are not the basis for "what Claude can ship this session."
-
-See [[execution-discipline]], [[opus48-planning-regression]].
