@@ -15,6 +15,7 @@ import { readState, writeState } from "../lifecycle/install-state.ts";
 import { statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { exitCodeFor } from "../cli-exit-code.ts";
+import { parse as parseToml } from "smol-toml";
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const FAIL_RUNNER = "cp-no-such-runner-xyz"; // forces the owned fallback (deterministic, offline)
@@ -921,4 +922,199 @@ test("blocked-server probe: a surviving blocked server in a dest config fails th
   assert.ok(!check.pass && /context7/.test(check.detail), "the survivor is named: " + check.detail);
   assert.ok(r.notes.some((n) => /rolled back/.test(n)), "install rolled back");
   rmSync(dest, { recursive: true, force: true });
+});
+
+// --- item 4 (MCP consent): wire and start an MCP server only when accepted ---
+
+test("codex fallback install wires only the accepted MCP server", () => {
+  const base = {
+    scope: "project" as const, harness: "codex", tokenMap: TOKENS, tiers: ["core" as const],
+    committedAt: "2026-06-16", packageRoot: REPO, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  const none = destDir();
+  const r0 = runSetup({ ...base, root: none, statePath: join(none, "_state.json"), acceptedTools: [] });
+  assert.ok(r0.verify?.allPass, "green: " + JSON.stringify(r0.verify?.checks));
+  assert.ok(!existsSync(join(none, ".codex", "config.toml")), "nothing accepted: no config.toml");
+  rmSync(none, { recursive: true, force: true });
+
+  const one = destDir();
+  const r1 = runSetup({ ...base, root: one, statePath: join(one, "_state.json"), acceptedTools: ["recall"] });
+  assert.ok(r1.verify?.allPass, "green: " + JSON.stringify(r1.verify?.checks));
+  const toml = parseToml(readFileSync(join(one, ".codex", "config.toml"), "utf8")) as {
+    mcp_servers?: Record<string, unknown>;
+  };
+  assert.deepEqual(Object.keys(toml.mcp_servers ?? {}), ["recall"], "only the accepted server is wired");
+  rmSync(one, { recursive: true, force: true });
+});
+
+// A package root of made-up MCP servers: their commands resolve on no PATH, so a
+// handshake only looks them up and never starts anything. Tasks 3 and 4 use it so
+// no test can start recall or download context7.
+function bogusPackageRoot(): string {
+  const pkg = mkdtempSync(join(tmpdir(), "cp-bogus-pkg-"));
+  mkdirSync(join(pkg, ".rulesync", "rules"), { recursive: true });
+  writeFileSync(join(pkg, ".rulesync", "rules", "operating-rules.md"), "# Rules\n\nBe careful.\n", "utf8");
+  writeFileSync(
+    join(pkg, ".rulesync", "mcp.json"),
+    JSON.stringify({
+      mcpServers: {
+        "cp-bogus-a": { type: "stdio", command: "cp-bogus-a-cmd-xyz", args: [], env: {} },
+        "cp-bogus-b": { type: "stdio", command: "cp-bogus-b-cmd-xyz", args: [], env: {} },
+      },
+    }),
+    "utf8",
+  );
+  return pkg;
+}
+
+function writeCleared(dest: string, names: string[] | "broken"): void {
+  mkdirSync(join(dest, ".conduct-platform"), { recursive: true });
+  writeFileSync(
+    join(dest, ".conduct-platform", "cleared-tools.json"),
+    names === "broken" ? '{"clearedTools": [,]}' : JSON.stringify({ clearedTools: names.map((name) => ({ name })) }),
+    "utf8",
+  );
+}
+
+function recordOf(statePath: string, dest: string): Record<string, unknown> {
+  const rec = readState(statePath).state.installs.find((i) => i.root === dest);
+  assert.ok(rec, "an install record exists");
+  return rec as unknown as Record<string, unknown>;
+}
+
+test("an update without acceptedTools reuses and records the accepted set", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "codex", tokenMap: TOKENS, tiers: ["core" as const],
+    committedAt: "2026-06-16", packageRoot: REPO, statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  runSetup({ ...base, acceptedTools: ["recall"] });
+  const u = runVerb("update", base);
+  assert.deepEqual(u.errors, []);
+  assert.deepEqual(recordOf(statePath, dest)["acceptedTools"], ["recall"], "the recorded set is reused and kept");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("doctor on a record without an accepted set starts nothing and says so", () => {
+  const pkg = bogusPackageRoot();
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "codex", tokenMap: TOKENS, tiers: ["core" as const],
+    committedAt: "2026-06-16", packageRoot: pkg, statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  const r = runSetup({ ...base, acceptedTools: ["cp-bogus-a", "cp-bogus-b"] });
+  assert.ok(r.verify?.allPass, "green: " + JSON.stringify(r.verify?.checks));
+  // Age the record the way lifecycle.test.ts does: an old record, not tampering.
+  const aged = readState(statePath);
+  for (const i of aged.state.installs) delete (i as { acceptedTools?: string[] }).acceptedTools;
+  writeState(aged.state, statePath);
+
+  const doc = runVerb("doctor", base);
+  assert.ok(doc.notes.some((n) => /predates consent tracking/.test(n)), "doctor says why: " + JSON.stringify(doc.notes));
+  const hs = doc.verify!.checks.find((c) => c.name === "mcp-servers-handshake")!;
+  assert.ok(hs.detail.includes("cp-bogus-a: not started (not in conduct's accepted set)"), hs.detail);
+  assert.ok(hs.detail.includes("cp-bogus-b: not started (not in conduct's accepted set)"), hs.detail);
+
+  const u = runVerb("update", base);
+  assert.deepEqual(u.errors, []);
+  assert.equal(recordOf(statePath, dest)["acceptedTools"], undefined, "unknown never turns into declined");
+  assert.ok(u.notes.some((n) => /predates consent tracking/.test(n)), "the update says so: " + JSON.stringify(u.notes));
+  rmSync(dest, { recursive: true, force: true });
+  rmSync(pkg, { recursive: true, force: true });
+});
+
+test("enterprise update with a revoked approval drops it from the recorded set instead of refusing", () => {
+  const base = (dest: string) => ({
+    root: dest, scope: "project" as const, harness: "codex", tokenMap: ENTERPRISE_TOKENS,
+    tiers: ["core" as const], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath: join(dest, "_state.json"), emitRunner: FAIL_RUNNER, verifyMcp: false,
+    profile: "enterprise" as const,
+  });
+
+  const dest = destDir();
+  writeCleared(dest, ["serena"]);
+  const i = runSetup({ ...base(dest), acceptedTools: ["serena"] });
+  assert.deepEqual(i.errors, []);
+  assert.ok(i.verify?.allPass, "install green: " + JSON.stringify(i.verify?.checks));
+  writeCleared(dest, []);
+  const u = runVerb("update", base(dest));
+  assert.deepEqual(u.errors, [], "no refusal");
+  assert.ok(u.notes.some((n) => /enterprise: serena is no longer cleared; dropped from the accepted set/.test(n)), JSON.stringify(u.notes));
+  assert.ok(!(recordOf(join(dest, "_state.json"), dest)["acceptedTools"] as string[]).includes("serena"), "dropped from the record");
+  const explicit = runVerb("update", { ...base(dest), acceptedTools: ["serena"] });
+  assert.equal(exitCodeFor(explicit), 4, "an explicit blocked name still refuses");
+  rmSync(dest, { recursive: true, force: true });
+
+  const dest2 = destDir();
+  writeCleared(dest2, ["serena"]);
+  runSetup({ ...base(dest2), acceptedTools: ["serena"] });
+  writeCleared(dest2, "broken");
+  const u2 = runVerb("update", base(dest2));
+  assert.deepEqual(u2.errors, []);
+  assert.ok(!u2.notes.some((n) => /rolled back/.test(n)), "no rollback: " + JSON.stringify(u2.notes));
+  assert.ok((recordOf(join(dest2, "_state.json"), dest2)["acceptedTools"] as string[]).includes("serena"), "kept in the record");
+  assert.ok(u2.notes.some((n) => /cleared-tools\.json could not be read; your accepted tools are kept/.test(n)), JSON.stringify(u2.notes));
+  rmSync(dest2, { recursive: true, force: true });
+});
+
+test("enterprise: an update removes the entry conduct wired for a server that is blocked now", () => {
+  const base = (dest: string) => ({
+    root: dest, scope: "project" as const, harness: "codex", tokenMap: ENTERPRISE_TOKENS,
+    tiers: ["core" as const], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath: join(dest, "_state.json"), emitRunner: FAIL_RUNNER, verifyMcp: false,
+    profile: "enterprise" as const,
+  });
+  const cases: Array<{ label: string; tool: string; update: { acceptedTools?: string[] } }> = [
+    { label: "a set reused from the record", tool: "serena", update: {} },
+    { label: "an explicit set that leaves it out", tool: "serena", update: { acceptedTools: [] } },
+    { label: "a core server the org stops clearing", tool: "context7", update: {} },
+  ];
+  for (const c of cases) {
+    const dest = destDir();
+    const toml = join(dest, ".codex", "config.toml");
+    writeCleared(dest, [c.tool]);
+    const i = runSetup({ ...base(dest), acceptedTools: [c.tool] });
+    assert.ok(i.verify?.allPass, `${c.label}: install green: ` + JSON.stringify(i.verify?.checks));
+    assert.ok(existsSync(toml), `${c.label}: ${c.tool} wired`);
+    writeCleared(dest, []);
+    const u = runVerb("update", { ...base(dest), ...c.update });
+    assert.deepEqual(u.errors, [], `${c.label}: no refusal`);
+    assert.ok(u.verify?.allPass, `${c.label}: update green: ` + JSON.stringify(u.verify?.checks));
+    assert.ok(!u.notes.some((n) => /rolled back/.test(n)), `${c.label}: no rollback: ` + JSON.stringify(u.notes));
+    assert.ok(!existsSync(toml), `${c.label}: the blocked server was the only one, so config.toml is gone`);
+    assert.ok(
+      u.notes.some((n) => n.startsWith(`enterprise: ${c.tool} is not cleared; removed from `)),
+      `${c.label}: the removal is reported: ` + JSON.stringify(u.notes),
+    );
+    rmSync(dest, { recursive: true, force: true });
+  }
+});
+
+test("an upgrade names an unaccepted server, never starts it, and uninstall removes it", () => {
+  const pkg = bogusPackageRoot();
+  const dest = destDir();
+  const toml = join(dest, ".codex", "config.toml");
+  const base = {
+    root: dest, scope: "project" as const, harness: "codex", tokenMap: TOKENS, tiers: ["core" as const],
+    committedAt: "2026-06-16", packageRoot: pkg, statePath: join(dest, "_state.json"),
+    emitRunner: FAIL_RUNNER, verifyMcp: true, // made-up commands: looked up, never started
+  };
+  const i = runSetup({ ...base, acceptedTools: ["cp-bogus-a", "cp-bogus-b"] });
+  assert.ok(i.verify?.allPass, "install green: " + JSON.stringify(i.verify?.checks));
+  const u = runVerb("update", { ...base, acceptedTools: ["cp-bogus-a"] });
+  assert.ok(u.verify?.allPass, "update green: " + JSON.stringify(u.verify?.checks));
+  assert.ok(
+    u.notes.some((n) => /^mcp: cp-bogus-b was wired by an earlier install and is not in the accepted set; the install check does not start it; uninstall removes it/.test(n)),
+    "the unaccepted server is named: " + JSON.stringify(u.notes),
+  );
+  const hs = u.verify!.checks.find((c) => c.name === "mcp-servers-handshake")!;
+  assert.ok(hs.detail.includes("cp-bogus-b: not started (not in conduct's accepted set)"), hs.detail);
+  const servers = Object.keys((parseToml(readFileSync(toml, "utf8")) as { mcp_servers: Record<string, unknown> }).mcp_servers);
+  assert.deepEqual(servers.sort(), ["cp-bogus-a", "cp-bogus-b"], "config.toml keeps b");
+  runVerb("uninstall", base);
+  assert.ok(!existsSync(toml), "uninstall removes b with the rest, and the created file goes");
+  rmSync(dest, { recursive: true, force: true });
+  rmSync(pkg, { recursive: true, force: true });
 });

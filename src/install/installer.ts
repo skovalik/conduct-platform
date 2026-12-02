@@ -216,16 +216,20 @@ export interface McpServerConfig {
   env: Record<string, string>;
 }
 
-// The effective MCP server set to emit: the always-core servers (from the
-// canonical mcp.json) plus any accepted optional MCP-method tools, pulled from
-// their manifest `mcp` field. The orchestrator writes this into the staged
-// mcp.json before emission, so accepted servers flow through the normal
+// The effective MCP server set to emit: only the servers the user accepted. A
+// core server (from the canonical mcp.json) is wired only when accepted, the
+// same as an optional MCP-method tool, pulled from its manifest `mcp` field.
+// Nothing is wired without consent. The orchestrator writes this into the
+// staged mcp.json before emission, so accepted servers flow through the normal
 // per-harness emission path (no second MCP code path).
 //
 // Enterprise profile: the gate applies to the WHOLE set, core included. The
 // canonical core carries a third-party server (context7), and gating only the
 // accepted extras would wave the core one through: the exact bypass the
-// enterprise review found. An unknown name fails closed as third-party.
+// enterprise review found. `blocked` lists every uncleared third-party core
+// server whether or not it was accepted, so the exclusion is still reported
+// and the survivor probe still runs. An unknown name fails closed as
+// third-party.
 export function effectiveMcpServers(
   core: Record<string, { type?: string; command: string; args?: string[]; env?: Record<string, string> }>,
   acceptedMcpTools: string[],
@@ -242,6 +246,7 @@ export function effectiveMcpServers(
       blocked.push(name);
       continue;
     }
+    if (!acceptedMcpTools.includes(name)) continue;
     out[name] = { type: s.type ?? "stdio", command: s.command, args: s.args ?? [], env: s.env ?? {} };
   }
   for (const e of MANIFEST) {
@@ -254,4 +259,41 @@ export function effectiveMcpServers(
     out[e.name] = { type: "stdio", command: e.mcp.command, args: e.mcp.args, env: {} };
   }
   return { servers: out, blocked };
+}
+
+function isEmptyObject(v: unknown): boolean {
+  return !!v && typeof v === "object" && !Array.isArray(v) && Object.keys(v as object).length === 0;
+}
+
+// With nothing accepted, the generator still writes an MCP config holding an
+// empty server table (Claude's `.mcp.json` as `{"mcpServers": {}}`). Installing
+// it would add a file the user never asked for, so the orchestrator drops it
+// from the staged list. Only a file whose ONLY key is an empty server table is
+// dropped: a `.mcp.json` with `mcpServers` and a `.codex/config.toml` with
+// `mcp_servers`. Anything else (a server, a sibling key, a parse failure) is
+// kept for the normal merge to handle.
+export function dropEmptyMcpConfigs(files: string[]): { kept: string[]; dropped: string[] } {
+  const kept: string[] = [];
+  const dropped: string[] = [];
+  for (const f of files) {
+    const norm = f.replace(/\\/g, "/");
+    const key = norm.endsWith("/.mcp.json") || norm === ".mcp.json"
+      ? "mcpServers"
+      : norm.endsWith("/.codex/config.toml")
+        ? "mcp_servers"
+        : undefined;
+    let empty = false;
+    if (key) {
+      try {
+        const raw = readFileSync(f, "utf8");
+        const obj = (key === "mcpServers" ? JSON.parse(raw) : parseToml(raw)) as Record<string, unknown>;
+        const keys = Object.keys(obj);
+        empty = keys.length === 1 && keys[0] === key && isEmptyObject(obj[key]);
+      } catch {
+        empty = false;
+      }
+    }
+    (empty ? dropped : kept).push(f);
+  }
+  return { kept, dropped };
 }

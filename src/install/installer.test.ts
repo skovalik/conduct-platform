@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { payloadFromEmitted, corpusArtifacts, buildToolOffers, effectiveMcpServers, readClearedTools } from "./installer.ts";
+import * as installer from "./installer.ts";
 import { detect } from "../manifest/detect.ts";
 import { MANIFEST } from "../manifest/manifest.ts";
 
@@ -81,15 +82,44 @@ test("buildToolOffers classifies builtin/wire/offer-install and reflects detect(
   assert.ok(Array.isArray(beads.packageManagers));
 });
 
-test("effectiveMcpServers keeps core servers and adds only accepted optional ones", () => {
+// Item 4 (MCP consent): a core server is wired only when the user accepts it.
+// This replaces the old "keeps core servers" test, which pinned wiring recall and
+// context7 on every install.
+test("effectiveMcpServers wires a core server only when accepted", () => {
   const core = { recall: { command: "recall" }, context7: { command: "npx", args: ["-y", "x"] } };
-  const { servers: eff, blocked } = effectiveMcpServers(core, ["serena"]);
-  assert.ok(eff["recall"], "core recall kept");
-  assert.ok(eff["context7"], "core context7 kept");
-  assert.ok(eff["serena"], "accepted serena added");
-  assert.equal(eff["voice"], undefined, "non-accepted voice excluded");
-  assert.equal(eff["recall"]!.type, "stdio");
-  assert.equal(blocked.length, 0, "personal profile blocks nothing");
+  assert.deepEqual(Object.keys(effectiveMcpServers(core, ["serena"]).servers), ["serena"]);
+  const r = effectiveMcpServers(core, ["recall"]);
+  assert.deepEqual(Object.keys(r.servers), ["recall"]);
+  assert.equal(r.servers["recall"]!.type, "stdio");
+  assert.deepEqual(r.blocked, []);
+});
+
+test("enterprise: an unaccepted third-party core server is still reported blocked", () => {
+  const core = { recall: { command: "recall" }, context7: { command: "npx", args: ["-y", "x"] } };
+  const r = effectiveMcpServers(core, [], { profile: "enterprise", clearedTools: [] });
+  assert.deepEqual(r.servers, {});
+  assert.deepEqual(r.blocked, ["context7"]);
+});
+
+test("dropEmptyMcpConfigs drops an MCP-only config with no servers and keeps everything else", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cp-dropmcp-"));
+  const emptyJson = join(dir, "a", ".mcp.json");
+  const fullJson = join(dir, "b", ".mcp.json");
+  const settings = join(dir, ".claude", "settings.json");
+  const emptyToml = join(dir, ".codex", "config.toml");
+  for (const [p, body] of [
+    [emptyJson, '{"mcpServers":{}}'],
+    [fullJson, '{"mcpServers":{"recall":{"command":"recall-mcp"}}}'],
+    [settings, "{}"],
+    [emptyToml, "[mcp_servers]\n"],
+  ] as const) {
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, body, "utf8");
+  }
+  const r = installer.dropEmptyMcpConfigs([emptyJson, fullJson, settings, emptyToml]);
+  assert.deepEqual(r.kept, [fullJson, settings]);
+  assert.deepEqual(r.dropped, [emptyJson, emptyToml]);
+  rmSync(dir, { recursive: true, force: true });
 });
 
 // --- enterprise arc commit 3: provenance gates the offers and the WHOLE mcp set ---
@@ -107,9 +137,11 @@ test("enterprise offers: third-party blocked pending approval; cleared list unbl
   assert.equal(by("beads").provenance.origin, "third-party", "provenance rides the offer");
 });
 
+// Rewritten for item 4: recall now needs consent too, so it is accepted here;
+// the test still pins that enterprise gating covers the core set.
 test("enterprise mcp gating covers the CORE set, not only accepted extras", () => {
   const core = { recall: { command: "recall" }, context7: { command: "npx", args: ["-y", "x"] } };
-  const gated = effectiveMcpServers(core, ["serena", "voice"], {
+  const gated = effectiveMcpServers(core, ["recall", "context7", "serena", "voice"], {
     profile: "enterprise",
     clearedTools: ["serena"],
   });

@@ -121,7 +121,7 @@ export const MANIFEST: DepEntry[] = [
     summary: "Up-to-date library docs MCP server.",
     prereq: ["npx"],
     confidence: "runtime-verified",
-    install: { method: "mcp", hint: "MCP server (runs via npx). Added to your harness's MCP config when you accept." },
+    install: { method: "mcp", hint: "MCP server (runs via npx, which downloads it the first time it starts). Added to your harness's MCP config when you accept; the install check, and each update and doctor run, start it." },
     mcp: { command: "npx", args: ["-y", "@upstash/context7-mcp@4.0.0"] },
   },
   {

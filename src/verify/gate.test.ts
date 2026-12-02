@@ -22,6 +22,27 @@ function check(r: ReturnType<typeof verifyInstall>, name: string): boolean {
   return r.checks.find((c) => c.name === name)!.pass;
 }
 
+test("verifyInstall starts only servers named in handshakeOnly, listed first", () => {
+  // Made-up commands that resolve on no PATH: each is looked up, never started.
+  const dir = setup({
+    ".mcp.json": JSON.stringify({
+      mcpServers: {
+        b: { command: "cp-bogus-gate-b-xyz", args: [] },
+        a: { command: "cp-bogus-gate-a-xyz", args: [] },
+      },
+    }),
+  });
+  const r = verifyInstall(dir, {
+    files: [join(dir, ".mcp.json")],
+    mcpHandshake: true,
+    handshakeOnly: ["a"],
+  });
+  const hs = r.checks.find((c) => c.name === "mcp-servers-handshake")!;
+  assert.ok(hs.detail.startsWith("a: not-on-path"), "the accepted server is checked and listed first: " + hs.detail);
+  assert.ok(hs.detail.includes("b: not started (not in conduct's accepted set)"), "the other is named, not started: " + hs.detail);
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("a clean, fully-personalized install passes all checks", () => {
   const dir = setup({
     "CLAUDE.md": "# Rules\n\nPlan before code. See [x](memory/x.md).",

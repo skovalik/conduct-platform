@@ -32,7 +32,8 @@ import { collisionState } from "./collision.ts";
 import { upsertMarkdownRegion, removeMarkdownRegion } from "./merge/markdown.ts";
 import { mergeJsonWithRecord, removeJsonKeys, divergentOwnedPaths, type Json } from "./merge/json.ts";
 import { mergeTomlWithRecord, removeTomlKeys, divergentOwnedPathsToml } from "./merge/toml.ts";
-import { ownedAfterCollisions } from "./merge/deep-merge.ts";
+import { ownedAfterCollisions, valueAtPath, deletePath, isPlainObject } from "./merge/deep-merge.ts";
+import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 
 export interface PayloadArtifact {
   path: string;
@@ -52,7 +53,17 @@ export interface Payload {
   // Resolved by the orchestrator (input, else the recorded profile, else
   // personal); the lifecycle records it verbatim and never resolves defaults.
   profile?: InstallProfile;
+  // The accepted tool set the orchestrator resolved. Undefined keeps the prior
+  // record's set (or none), so an unknown set never turns into "declined".
+  acceptedTools?: string[];
+  // Owned keys to take out after every artifact is processed and before the
+  // commit point (the enterprise removal for servers the org blocks now). Each
+  // key is judged against the PRIOR record's recorded value, whether or not
+  // its file is still in the payload. `path` is copied from the prior record.
+  removeOwned?: Array<{ path: string; keyPaths: string[] }>;
 }
+
+export type RemovalOutcome = "removed" | "absent" | "left" | "unparseable";
 
 export interface OpResult {
   record?: InstallRecord;
@@ -63,6 +74,9 @@ export interface OpResult {
   // and wrote NOTHING. The orchestrator lifts this into SetupReport.errors so
   // scripted callers see a distinct outcome instead of vacuous success.
   refused?: string;
+  // One entry per key listed in payload.removeOwned. The lifecycle adds no
+  // notes for these; the caller words them.
+  removed?: Array<{ path: string; key: string; outcome: RemovalOutcome }>;
 }
 
 function readFileOr(path: string, fallback: string): string {
@@ -79,6 +93,36 @@ function writeAtomic(path: string, content: string): void {
   const tmp = path + ".tmp";
   writeFileSync(tmp, content, "utf8");
   renameSync(tmp, path);
+}
+
+// Parse a JSON or TOML config; empty text is an empty object, and anything
+// unparseable is undefined.
+function parseConfig(format: ArtifactFormat, text: string): Json | undefined {
+  try {
+    if (!text.trim()) return {};
+    const o: unknown = format === "toml" ? parseToml(text) : JSON.parse(text);
+    return isPlainObject(o) ? o : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function serializeConfig(format: ArtifactFormat, obj: Json): string {
+  return format === "toml" ? stringifyToml(obj) + "\n" : JSON.stringify(obj, null, 2) + "\n";
+}
+
+// Set the value at a dotted path, creating missing parents. A non-object
+// parent is left alone (nothing to attach to).
+function setPath(obj: Json, path: string, value: unknown): void {
+  const parts = path.split(".");
+  let cur: Json = obj;
+  for (const part of parts.slice(0, -1)) {
+    if (cur[part] === undefined) cur[part] = {};
+    const next = cur[part];
+    if (!isPlainObject(next)) return;
+    cur = next;
+  }
+  cur[parts[parts.length - 1]!] = value;
 }
 
 function priorRegionText(
@@ -135,6 +179,8 @@ export function install(
     commitPoint: false,
     profile: payload.profile ?? prior?.profile,
   };
+  const acceptedTools = payload.acceptedTools ?? prior?.acceptedTools;
+  if (acceptedTools) rec.acceptedTools = [...acceptedTools];
   upsertInstall(state, rec);
   writeState(state, statePath); // open the ledger (commitPoint still false)
 
@@ -218,17 +264,53 @@ export function install(
       // path, an ancestor, or a descendant disowns it, so uninstall can never
       // delete a value the user owns. The desired list alone recorded collided
       // keys as ours, and uninstall then deleted the user's values.
-      const owned = ownedAfterCollisions(pa.jsonKeyPaths ?? [], r.collisions);
-      const disownedCount = (pa.jsonKeyPaths ?? []).length - owned.length;
+      const newPaths = pa.jsonKeyPaths ?? [];
+      // Carry: an owned key this payload stopped shipping stays owned (so
+      // uninstall still removes it) when it is still on disk with the value we
+      // recorded. A changed value is the user's; a key listed for removal is
+      // the removal step's to decide, never carried.
+      const removing = new Set(
+        (payload.removeOwned ?? []).filter((ro) => ro.path === pa.path).flatMap((ro) => ro.keyPaths),
+      );
+      const dropped = (priorArt?.region.keyPaths ?? []).filter(
+        (k) => !newPaths.includes(k) && !removing.has(k),
+      );
+      let carried: string[] = [];
+      const priorRecorded = priorArt?.region.recordedJson;
+      if (dropped.length > 0 && !priorRecorded) {
+        notes.push(
+          `cannot carry owned keys from a record that predates recorded values (${pa.path}); uninstall + install to repair`,
+        );
+      } else if (dropped.length > 0 && priorRecorded) {
+        const div =
+          pa.format === "json"
+            ? divergentOwnedPaths(r.merged, dropped, priorRecorded)
+            : divergentOwnedPathsToml(r.merged, dropped, priorRecorded);
+        const mergedObj = parseConfig(pa.format, r.merged) ?? {};
+        carried = dropped.filter(
+          (k) => !div.divergent.includes(k) && valueAtPath(mergedObj, k) !== undefined,
+        );
+      }
+      const owned = ownedAfterCollisions([...newPaths, ...carried], r.collisions);
+      const carriedOwned = carried.filter((k) => owned.includes(k));
+      // Counted over the new paths only, so the note never prints a negative.
+      const disownedCount = newPaths.length - ownedAfterCollisions(newPaths, r.collisions).length;
+      const recordedJson = structuredClone(pa.json ?? {}) as Json;
+      for (const k of carriedOwned) setPath(recordedJson, k, structuredClone(valueAtPath(priorRecorded!, k)));
       region = {
         format: pa.format,
         keyPaths: owned,
-        recordedJson: pa.json ?? {},
+        recordedJson,
         hash: hashCanonical(JSON.stringify(pa.json ?? {})),
       };
       const repaired = r.replacedKeys.length ? `, repaired ${r.replacedKeys.length} owned` : "";
       const disowned = disownedCount ? `, ${disownedCount} collided key(s) stay the user's` : "";
       notes.push(`${cs}: merged ${r.addedKeys.length} ${pa.format} key(s)${repaired}${disowned} into ${pa.path}`);
+      if (carriedOwned.length > 0) {
+        notes.push(
+          `carried ${carriedOwned.length} owned key(s) no longer shipped in ${pa.path}; uninstall still removes them: ${carriedOwned.slice(0, 3).join(", ")}`,
+        );
+      }
       if (priorArt && !priorArt.region.recordedJson && r.collisions.length) {
         notes.push(
           `${pa.path}: the prior install predates recorded values; differing key(s) left as-is (${r.collisions.slice(0, 3).join(", ")}); uninstall + install to repair`,
@@ -256,10 +338,69 @@ export function install(
     writeState(state, statePath); // ledger after each artifact (crash-safe)
   }
 
+  // The removal step (removeOwned): after every artifact, before the commit
+  // point. Apart from it, an update stays add-only.
+  const removed: NonNullable<OpResult["removed"]> = [];
+  for (const ro of payload.removeOwned ?? []) {
+    const priorArt = prior?.artifacts.find((a) => a.path === ro.path);
+    const entry = rec.artifacts.find((a) => a.path === ro.path);
+    if (!priorArt || !entry || (entry.format !== "json" && entry.format !== "toml")) continue;
+    const base = parseConfig(entry.format, readFileOr(ro.path, ""));
+    if (!base) {
+      // Unparseable: the file and its entry stay exactly as they are.
+      for (const key of ro.keyPaths) removed.push({ path: ro.path, key, outcome: "unparseable" });
+      continue;
+    }
+    const priorRecorded = priorArt.region.recordedJson;
+    // Never mutate an object the prior record (or the seeded copy) shares.
+    entry.region = {
+      ...entry.region,
+      recordedJson: entry.region.recordedJson ? structuredClone(entry.region.recordedJson) : undefined,
+    };
+    let changed = false;
+    for (const key of ro.keyPaths) {
+      const onDisk = valueAtPath(base, key);
+      let outcome: RemovalOutcome;
+      if (onDisk === undefined) {
+        outcome = "absent";
+      } else if (priorRecorded && JSON.stringify(onDisk) === JSON.stringify(valueAtPath(priorRecorded, key))) {
+        deletePath(base, key.split("."));
+        changed = true;
+        outcome = "removed";
+      } else {
+        outcome = "left"; // the user changed it: it stays, and is not ours
+      }
+      entry.region.keyPaths = (entry.region.keyPaths ?? []).filter((k) => k !== key);
+      if (entry.region.recordedJson) deletePath(entry.region.recordedJson, key.split("."));
+      removed.push({ path: ro.path, key, outcome });
+    }
+    if (changed) {
+      // Rewriting re-serializes the file (TOML comments are lost, as at
+      // uninstall). A created file the removal empties goes, as at uninstall.
+      const merged = serializeConfig(entry.format, base);
+      if (entry.created && contentEmpty(entry.format, merged)) {
+        rmSync(ro.path);
+        pruneEmptyDirs(dirname(ro.path), payload.root);
+        rec.artifacts = rec.artifacts.filter((a) => a !== entry);
+      } else {
+        writeAtomic(ro.path, merged);
+        entry.sha256 = hashCanonical(readFileOr(ro.path, ""));
+      }
+    }
+    upsertInstall(state, rec);
+    writeState(state, statePath); // ledger after each removal (crash-safe)
+  }
+
   rec.commitPoint = true;
   upsertInstall(state, rec);
   writeState(state, statePath); // the COMMIT POINT (last write)
-  return { record: rec, conflicts, collisions, notes };
+  return {
+    record: rec,
+    conflicts,
+    collisions,
+    notes,
+    ...(payload.removeOwned ? { removed } : {}),
+  };
 }
 
 export interface UninstallOptions {

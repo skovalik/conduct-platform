@@ -21,8 +21,9 @@ directly: `node --experimental-strip-types src/cli-impl.ts <verb> --input <f>`.
 Verbs: `install` (default), `update` (re-applies; replaces our recorded regions
 in place), `uninstall` (removes only our content), `resume` (completes a crashed
 install), `rollback` (removes a partial), `rules` (re-asserts, no file changes),
-`doctor` (re-runs the verification gate, including MCP server handshakes, against
-an existing install; changes nothing; `committedAt` not required).
+`doctor` (re-runs the verification gate, including handshakes of the servers you
+accepted, against an existing install; changes nothing; `committedAt` not
+required).
 
 Exit codes (checked in this order: refusal, gate, conflicts):
 
@@ -44,13 +45,13 @@ Exit codes (checked in this order: refusal, gate, conflicts):
 | `tokenMap` | object | yes | The confirmed token values (see below). Fill every token you confirmed; omit `CONTINUE_HERE` (it is seeded, not filled). |
 | `tiers` | string[] | yes | Which companion tiers to consider: `core`, `recommended`, `optional`. |
 | `profile` | `"personal"` \| `"enterprise"` | no | The install profile, a field on this JSON (there is no CLI flag). Omitted: a prior record's profile wins on every verb, else `personal`. An explicit profile differing from the recorded one refuses with exit `4`; the supported transition is uninstall, then reinstall. Enterprise expects the six enterprise tokens in `tokenMap` and gates third-party companions and MCP servers against `.conduct-platform/cleared-tools.json` at the root (fail-closed). |
-| `acceptedTools` | string[] | no | Tool names the user consented to. Accepted MCP tools are wired into the harness MCP config. |
+| `acceptedTools` | string[] | no | Tool names the user consented to. Only accepted MCP tools are wired into the harness MCP config, core servers included; `[]` means nothing is accepted. The install record keeps the set, and an `update` (or `install` over a prior record) that omits the field reuses it. An install from before consent tracking has no recorded set: an update without the field leaves it unknown, wires nothing new, and says so; pass the field once to record it. |
 | `hook` | boolean | no | Apply the SessionStart reminder (project scope, explicit yes). |
 | `committedAt` | string | yes | The install date you confirmed. Required; the CLI never invents it. |
 | `packageRoot` | string | no | Where `.rulesync/`, `payload/`, and `scaffold/` live. Defaults to the current working directory. |
 | `statePath` | string | no | Override the install-state path (default `~/.conduct-platform/install-state.json`). |
 | `emitRunner` | string | no | Test seam only: a runner name that fails forces the owned fallback. Leave unset in real installs. |
-| `verifyMcp` | boolean | no | Default `true`: the gate spawns each wired MCP server and requires a JSON-RPC initialize handshake (a tool not yet installed, or a timeout, is an honest note, not a failure). Set `false` only for hermetic test runs. |
+| `verifyMcp` | boolean | no | Default `true`: the gate spawns each MCP server you accepted and requires a JSON-RPC initialize handshake (a tool not yet installed, or a timeout, is an honest note, not a failure). A server found in the config that is not in the accepted set (for example one an older version wired) is listed as not started and never spawned. Set `false` only for hermetic test runs. |
 
 ### Token names
 

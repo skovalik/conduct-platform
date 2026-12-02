@@ -88,6 +88,11 @@ export function verifyInstall(
     // config cannot prove a blocked server absent.
     blockedServers?: string[];
     probeConfigs?: string[];
+    // The servers the handshake may start: conduct's accepted set. Every other
+    // server found in the files is listed as not started, never spawned (an
+    // older install may have wired a server the user never accepted).
+    // Undefined keeps the old behavior: every wired server is handshaken.
+    handshakeOnly?: string[];
   } = {},
 ): VerifyResult {
   // With an explicit file list (the install record's artifacts) scan ONLY those,
@@ -234,9 +239,15 @@ export function verifyInstall(
     const wired = wiredServersIn(
       files.filter((f) => f.toLowerCase().endsWith(".json") || f.toLowerCase().endsWith(".toml")),
     );
+    const only = opts.handshakeOnly ? new Set(opts.handshakeOnly) : undefined;
     const failures: string[] = [];
     const details: string[] = [];
+    const notStarted: string[] = [];
     for (const s of wired) {
+      if (only && !only.has(s.name)) {
+        notStarted.push(`${s.name}: not started (not in conduct's accepted set)`);
+        continue;
+      }
       const h = mcpHandshake(s.command, s.args);
       details.push(`${s.name}: ${h.status} (${h.detail})`);
       if (h.status === "no-handshake") failures.push(s.name);
@@ -244,7 +255,9 @@ export function verifyInstall(
     checks.push({
       name: "mcp-servers-handshake",
       pass: failures.length === 0,
-      detail: wired.length ? details.slice(0, 5).join("; ") : "no wired MCP servers to handshake",
+      detail: wired.length
+        ? [...details.slice(0, 5), ...notStarted].join("; ")
+        : "no wired MCP servers to handshake",
     });
   }
 

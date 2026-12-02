@@ -64,6 +64,10 @@ export interface InstallRecord {
   commitPoint: boolean; // true only once the whole install completed
   // Absent on records that predate profiles: personal by construction.
   profile?: InstallProfile;
+  // The tools the user accepted, as the orchestrator resolved them. An update
+  // that names no set reuses this one. Absent on records that predate consent
+  // tracking: the set is unknown, never read as "declined".
+  acceptedTools?: string[];
 }
 
 export interface InstallState {

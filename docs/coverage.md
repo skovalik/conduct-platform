@@ -6,8 +6,8 @@ The honesty rule behind this table: a stamp claims exactly what was verified, no
 
 | Harness | Rules | MCP wiring | SessionStart hook | Commands / subagents | Stamp |
 |---|---|---|---|---|---|
-| Claude Code (`claude`) | native (generator) or AGENTS.md floor (fallback) | `.mcp.json` (generator path) | `.claude/settings.json`, launcher in `.conduct-platform/hooks/` | generator path | **runtime-verified**: real installs, both profiles, at the real CLI; live MCP handshakes; the hook proven FIRING in a real session (marker test), not just written |
-| Codex (`codex`) | native via the owned emitter, even with the generator down | `.codex/config.toml` | `.codex/hooks.json` | owned emitter (rules, MCP, agents) | **docs-level**: the owned emitter is unit-tested and its output shape follows the docs; no live Codex run yet |
+| Claude Code (`claude`) | native (generator) or AGENTS.md floor (fallback) | `.mcp.json` (generator path), accepted servers only | `.claude/settings.json`, launcher in `.conduct-platform/hooks/` | generator path | **runtime-verified**: real installs, both profiles, at the real CLI; live MCP handshakes; the hook proven FIRING in a real session (marker test), not just written |
+| Codex (`codex`) | native via the owned emitter, even with the generator down | `.codex/config.toml`, accepted servers only | `.codex/hooks.json` | owned emitter (rules, MCP, agents) | **docs-level**: the owned emitter is unit-tested and its output shape follows the docs; no live Codex run yet |
 | Gemini (`gemini`) | generator | `.gemini/settings.json` | `.gemini/settings.json` (merged, never overwritten) | generator | **docs-level**: generator emission verified; no live Gemini run yet |
 | Antigravity | AGENTS.md floor only (by decision) | none | AGENTS.md banner | none | **floor** |
 | Everything else (Cursor, Cline, opencode, any AGENTS.md reader) | AGENTS.md floor | none (the floor has no MCP) | AGENTS.md banner | none | **floor** |

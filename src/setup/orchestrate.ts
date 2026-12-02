@@ -5,7 +5,7 @@
 // procedure); this is the deterministic, testable half.
 //
 // Flow: stage the canonical source (never the destination) -> write the effective
-// MCP set (core + accepted optional) -> emit (generator, else owned fallback) ->
+// MCP set (only the servers the user accepted) -> emit (generator, else owned fallback) ->
 // tokenize-last across emitted + corpus + scaffold -> remap staging paths to the
 // destination -> lifecycle merge into the user's files (never clobbering) -> verify
 // the gate scoped to ONLY our installed artifacts. Staging keeps an existing user
@@ -38,6 +38,7 @@ import {
   corpusArtifacts,
   scaffoldArtifacts,
   readClearedTools,
+  dropEmptyMcpConfigs,
   type ToolOffer,
 } from "../install/installer.ts";
 import { provenanceOf } from "../manifest/manifest.ts";
@@ -49,6 +50,8 @@ import {
   type OpResult,
 } from "../lifecycle/lifecycle.ts";
 import { readState, findInstall, corruptStateMessage, stateDir } from "../lifecycle/install-state.ts";
+import { valueAtPath } from "../lifecycle/merge/deep-merge.ts";
+import { parse as parseToml } from "smol-toml";
 import { verifyInstall, type VerifyResult } from "../verify/gate.ts";
 import { discoverabilitySheet } from "../onboarding/discoverability.ts";
 import { renderGuidedRun } from "../onboarding/guided-run.ts";
@@ -231,6 +234,24 @@ function doctorBlockedServers(root: string): string[] {
   ).map((e) => e.name);
 }
 
+// The server name in an owned MCP key path (`mcpServers.<name>` in JSON,
+// `mcp_servers.<name>` in TOML), or undefined for any other key.
+function mcpServerName(keyPath: string): string | undefined {
+  return /^(?:mcpServers|mcp_servers)\.(.+)$/.exec(keyPath)?.[1];
+}
+
+// Whether a JSON or TOML config on disk holds a key path. Read-only; an
+// unreadable or unparseable file reads as not holding it.
+function configHasKey(path: string, format: string, keyPath: string): boolean {
+  try {
+    const raw = readFileSync(path, "utf8");
+    const obj = (format === "toml" ? parseToml(raw) : JSON.parse(raw)) as Record<string, unknown>;
+    return valueAtPath(obj, keyPath) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
 function onboarding(profile: "personal" | "enterprise" = "personal"): Onboarding {
   return {
     discoverability: discoverabilitySheet(profile),
@@ -267,28 +288,69 @@ export function runSetup(input: SetupInput): SetupReport {
   }
 
   const pkg = input.packageRoot ?? process.cwd();
-  const accepted = input.acceptedTools ?? [];
   const dest = input.root;
   const notes: string[] = [];
 
+  // The accepted set: what the input names, else what the record holds, else
+  // nothing (an explicit [] means nothing is accepted). `recordAccepted` is
+  // what the new record keeps: the resolved set, [] on a first install, and
+  // undefined over a record that predates consent tracking when the input
+  // names no set, so "unknown" never turns into "declined".
+  const acceptedSource: "input" | "record" | "none" = input.acceptedTools
+    ? "input"
+    : priorRec?.acceptedTools
+      ? "record"
+      : "none";
+  let accepted: string[] = input.acceptedTools ?? priorRec?.acceptedTools ?? [];
+  let recordAccepted: string[] | undefined =
+    acceptedSource !== "none" ? [...accepted] : priorRec ? undefined : [];
+  if (acceptedSource === "none" && priorRec) {
+    notes.push(
+      "update: this install predates consent tracking; run update with your accepted tools to re-enable MCP handshakes",
+    );
+  }
+
   // Enterprise gating inputs, resolved before ANYTHING runs: the cleared list
   // is fail-closed (absent = nothing cleared; unparseable = nothing cleared,
-  // with the note surfaced), and an ACCEPTED tool that is blocked refuses the
-  // whole run pre-staging, because consent to a tool the org has not approved
-  // is a contradiction the install must not paper over.
+  // with the note surfaced), and a tool the INPUT names that is blocked
+  // refuses the whole run pre-staging, because consent to a tool the org has
+  // not approved is a contradiction the install must not paper over. A set
+  // reused from the record is the org's revocation, not the user's choice:
+  // its blocked names leave the set with a note instead of refusing.
   const clearedRead = profile === "enterprise" ? readClearedTools(dest) : { names: [] };
   if (clearedRead.note) notes.push(clearedRead.note);
   if (profile === "enterprise") {
-    const blockedAccepted = accepted.filter(
-      (n) => provenanceOf(n).origin === "third-party" && !clearedRead.names.includes(n),
-    );
-    if (blockedAccepted.length > 0) {
-      return refuse(
-        "install",
-        `accepted tool(s) are blocked in the enterprise profile pending org approval: ` +
-          `${blockedAccepted.join(", ")}. Add them to .conduct-platform/cleared-tools.json ` +
-          `after approval, or remove them from acceptedTools.`,
-      );
+    const blockedNow = (n: string): boolean =>
+      provenanceOf(n).origin === "third-party" && !clearedRead.names.includes(n);
+    if (acceptedSource === "input") {
+      const blockedAccepted = accepted.filter(blockedNow);
+      if (blockedAccepted.length > 0) {
+        return refuse(
+          "install",
+          `accepted tool(s) are blocked in the enterprise profile pending org approval: ` +
+            `${blockedAccepted.join(", ")}. Add them to .conduct-platform/cleared-tools.json ` +
+            `after approval, or remove them from acceptedTools.`,
+        );
+      }
+    } else {
+      const revoked = accepted.filter(blockedNow);
+      if (revoked.length > 0) {
+        if (clearedRead.note) {
+          // An unreadable list says nothing about approvals: keep the record,
+          // but wire nothing blocked (fail closed).
+          notes.push(
+            "enterprise: cleared-tools.json could not be read; your accepted tools are kept and come back once it is fixed",
+          );
+        } else {
+          for (const n of revoked) {
+            notes.push(`enterprise: ${n} is no longer cleared; dropped from the accepted set`);
+          }
+          recordAccepted = recordAccepted?.filter((n) => !revoked.includes(n));
+        }
+        // The wiring set never holds a name that is blocked now, so the install
+        // check never looks for it as an accepted server.
+        accepted = accepted.filter((n) => !blockedNow(n));
+      }
     }
   }
   const offers = buildToolOffers(input.tiers, { profile, clearedTools: clearedRead.names });
@@ -315,7 +377,8 @@ export function runSetup(input: SetupInput): SetupReport {
       }
     }
 
-    // 2. effective MCP set (core + accepted optional) -> staged mcp.json.
+    // 2. effective MCP set -> staged mcp.json. Only servers the user accepted
+    // are wired, core servers included: nothing is wired without consent.
     // Enterprise gates the WHOLE set, core included (the core carries a
     // third-party server; gating only the extras would wave it through).
     const core = readCanonical(join(staging, ".rulesync")).mcpServers;
@@ -338,6 +401,13 @@ export function runSetup(input: SetupInput): SetupReport {
     // 3. emit into staging (generator, else the owned fallback)
     const emit = emitReal(staging, input.harness, { runner: input.emitRunner });
     notes.push(...emit.notes);
+    // With nothing accepted the generator still writes an MCP config holding
+    // an empty server table; never lay down a file the user did not ask for.
+    const mcpTrim = dropEmptyMcpConfigs(emit.files);
+    emit.files = mcpTrim.kept;
+    for (const f of mcpTrim.dropped) {
+      notes.push(`mcp: no server accepted; ${relative(staging, f).replace(/\\/g, "/")} not written`);
+    }
 
     // 3a. enterprise + claude: the DETERMINISTIC half of the boundary. The
     // judgment rules are advisory; this fragment is what the harness enforces:
@@ -499,6 +569,24 @@ export function runSetup(input: SetupInput): SetupReport {
     artifacts.push(...corpusArtifacts(stagedMemory, join(dest, "memory")));
     artifacts.push(...scaffoldArtifacts(stagedScaffold, join(dest, "memory")));
 
+    // 7a. enterprise removal (Decision 6): every MCP server key the prior
+    // record owned whose server is blocked NOW (by the gated set, or by the
+    // current cleared list) is listed for removal. The lifecycle removes it if
+    // its value is unchanged. Paths are copied from the record, never rebuilt
+    // (record paths use backslashes on Windows).
+    let removeOwned: Payload["removeOwned"];
+    if (profile === "enterprise" && priorRec) {
+      const blockedNow = new Set([...eff.blocked, ...doctorBlockedServers(dest)]);
+      for (const a of priorRec.artifacts) {
+        if (a.format !== "json" && a.format !== "toml") continue;
+        const keys = (a.region.keyPaths ?? []).filter((k) => {
+          const name = mcpServerName(k);
+          return name !== undefined && blockedNow.has(name);
+        });
+        if (keys.length > 0) (removeOwned ??= []).push({ path: a.path, keyPaths: keys });
+      }
+    }
+
     // 7. merge into the destination (never clobbering the user's own content)
     const payload: Payload = {
       harness: input.harness,
@@ -508,9 +596,45 @@ export function runSetup(input: SetupInput): SetupReport {
       tokenMap: input.tokenMap,
       artifacts,
       profile,
+      acceptedTools: recordAccepted,
+      removeOwned,
     };
     const op = lifecycleInstall(payload, input.committedAt, input.statePath);
     notes.push(...op.notes);
+
+    // What the enterprise removal did, one note per key ("absent" needs none).
+    for (const x of op.removed ?? []) {
+      const name = mcpServerName(x.key) ?? x.key;
+      if (x.outcome === "removed") notes.push(`enterprise: ${name} is not cleared; removed from ${x.path}`);
+      else if (x.outcome === "left") {
+        notes.push(`enterprise: ${name} is not cleared; you changed its entry in ${x.path}, so it stays; remove it`);
+      } else if (x.outcome === "unparseable") {
+        notes.push(`conflict: ${x.path} could not be parsed; ${name} was not removed`);
+      }
+    }
+
+    // Name every MCP server an earlier install wired that is not in the
+    // accepted set now (and that the removal above did not handle): the
+    // check never starts it, and the user decides what happens to it.
+    const listedForRemoval = new Set(
+      (removeOwned ?? []).flatMap((ro) => ro.keyPaths.map((k) => ro.path + "\u0000" + k)),
+    );
+    for (const a of priorRec?.artifacts ?? []) {
+      for (const k of a.region.keyPaths ?? []) {
+        const name = mcpServerName(k);
+        if (name === undefined || name in eff.servers || listedForRemoval.has(a.path + "\u0000" + k)) continue;
+        const stillOwned = op.record?.artifacts.find((x) => x.path === a.path)?.region.keyPaths?.includes(k);
+        if (stillOwned) {
+          notes.push(
+            `mcp: ${name} was wired by an earlier install and is not in the accepted set; the install check does not start it; uninstall removes it, or delete it from ${a.path}`,
+          );
+        } else if (configHasKey(a.path, a.format, k)) {
+          notes.push(
+            `mcp: ${name} is not in the accepted set; you changed its entry in ${a.path}, so it is yours now; delete it there if you no longer want it`,
+          );
+        }
+      }
+    }
 
     // Hook outcome, decided by what the merge ACTUALLY did (see 3b above).
     if (hookIntent) {
@@ -546,6 +670,7 @@ export function runSetup(input: SetupInput): SetupReport {
       profile,
       blockedServers: eff.blocked,
       probeConfigs: probeConfigPaths(dest, input.harness),
+      handshakeOnly: Object.keys(eff.servers), // start only what was accepted and wired
     });
     if (!verify.allPass) {
       const rb = lifecycleUninstall(
@@ -615,12 +740,21 @@ export function runDoctor(input: SetupInput): SetupReport {
   }
   const files = rec.artifacts.filter((a) => !a.standingConflict).map((a) => a.path);
   const docProfile = rec.profile ?? "personal";
+  const docBlocked = docProfile === "enterprise" ? doctorBlockedServers(input.root) : undefined;
+  // Doctor starts only the servers the user accepted (minus, on enterprise, any
+  // the org blocks today). A record without a set starts nothing.
+  if (!rec.acceptedTools) {
+    notes.push(
+      "doctor: this install predates consent tracking; run update with your accepted tools to re-enable MCP handshakes",
+    );
+  }
   const verify = verifyInstall(input.root, {
     files,
     mcpHandshake: true,
     profile: docProfile,
-    blockedServers: docProfile === "enterprise" ? doctorBlockedServers(input.root) : undefined,
+    blockedServers: docBlocked,
     probeConfigs: probeConfigPaths(input.root, input.harness),
+    handshakeOnly: (rec.acceptedTools ?? []).filter((n) => !(docBlocked ?? []).includes(n)),
   });
   notes.push(
     `doctor: ${verify.allPass ? "all checks pass" : "issues found"} across ${files.length} recorded artifact(s); nothing was changed`,

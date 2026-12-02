@@ -608,3 +608,210 @@ test("backup content round-trips byte-identical through the restore copy", () =>
   );
   rmSync(dir, { recursive: true, force: true });
 });
+
+// --- item 4: an update keeps ownership of owned keys it stops shipping (carry),
+// and the enterprise removal (removeOwned) takes out entries for blocked servers ---
+
+const SERVERS = {
+  recall: { command: "recall-mcp", args: [] },
+  serena: { command: "uvx", args: ["serena"] },
+};
+
+function mcpPayload(dir: string, names: Array<keyof typeof SERVERS>, extra: Partial<Payload> = {}): Payload {
+  const mcpServers: Record<string, unknown> = {};
+  for (const n of names) mcpServers[n] = SERVERS[n];
+  return {
+    harness: "codex",
+    scope: "project",
+    root: dir,
+    formatVersion: "0.0.0",
+    tokenMap: {},
+    artifacts: [
+      {
+        path: join(dir, ".mcp.json"),
+        format: "json",
+        json: { mcpServers },
+        jsonKeyPaths: names.map((n) => `mcpServers.${n}`),
+      },
+    ],
+    ...extra,
+  };
+}
+
+function entryFor(statePath: string, path: string) {
+  return readState(statePath).state.installs[0]!.artifacts.find((a) => a.path === path);
+}
+
+function readJson(path: string): { mcpServers?: Record<string, { command?: string }> } {
+  return JSON.parse(readFileSync(path, "utf8"));
+}
+
+test("update keeps ownership of an owned key the new payload no longer carries", () => {
+  const { dir, statePath } = tmp();
+  const mcp = join(dir, ".mcp.json");
+  install(mcpPayload(dir, ["recall", "serena"]), DATE, statePath);
+  const r = install(mcpPayload(dir, ["recall"]), DATE, statePath);
+  const e = entryFor(statePath, mcp)!;
+  assert.deepEqual([...e.region.keyPaths!].sort(), ["mcpServers.recall", "mcpServers.serena"], "serena stays owned");
+  assert.deepEqual(
+    (e.region.recordedJson as { mcpServers: Record<string, unknown> }).mcpServers["serena"],
+    SERVERS.serena,
+    "its prior value is recorded",
+  );
+  assert.ok(
+    r.notes.some((n) => n === `carried 1 owned key(s) no longer shipped in ${mcp}; uninstall still removes them: mcpServers.serena`),
+    JSON.stringify(r.notes),
+  );
+  uninstall(dir, "codex", {}, statePath);
+  assert.ok(!existsSync(mcp), "uninstall removes the carried key with the rest, and the created file goes");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("update does not carry a dropped key the user changed", () => {
+  const { dir, statePath } = tmp();
+  const mcp = join(dir, ".mcp.json");
+  install(mcpPayload(dir, ["recall", "serena"]), DATE, statePath);
+  const onDisk = readJson(mcp);
+  onDisk.mcpServers!["serena"]!.command = "my-serena";
+  writeFileSync(mcp, JSON.stringify(onDisk, null, 2) + "\n", "utf8");
+  install(mcpPayload(dir, ["recall"]), DATE, statePath);
+  assert.ok(!entryFor(statePath, mcp)!.region.keyPaths!.includes("mcpServers.serena"), "the user's value is not ours");
+  uninstall(dir, "codex", {}, statePath);
+  assert.equal(readJson(mcp).mcpServers!["serena"]!.command, "my-serena", "uninstall keeps the user's entry");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a collision on an ancestor disowns a carried key", () => {
+  const { dir, statePath } = tmp();
+  const cfg = join(dir, "cfg.json");
+  const p = (json: Record<string, unknown>, keyPaths: string[]): Payload => ({
+    harness: "codex", scope: "project", root: dir, formatVersion: "0.0.0", tokenMap: {},
+    artifacts: [{ path: cfg, format: "json", json, jsonKeyPaths: keyPaths }],
+  });
+  install(p({ a: { b: 1 } }, ["a.b"]), DATE, statePath);
+  writeFileSync(cfg, JSON.stringify({ a: { b: 1, c: 2 } }), "utf8"); // the user adds a sibling under a
+  install(p({ a: 5 }, ["a"]), DATE, statePath); // collides on a, the ancestor of the dropped a.b
+  assert.deepEqual(entryFor(statePath, cfg)!.region.keyPaths, [], "a.b is disowned by the collision on a");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a record without recordedJson carries nothing and says so", () => {
+  const { dir, statePath } = tmp();
+  const mcp = join(dir, ".mcp.json");
+  install(mcpPayload(dir, ["recall", "serena"]), DATE, statePath);
+  const aged = readState(statePath);
+  for (const a of aged.state.installs[0]!.artifacts) delete a.region.recordedJson;
+  writeState(aged.state, statePath);
+  const r = install(mcpPayload(dir, ["recall"]), DATE, statePath);
+  assert.ok(!entryFor(statePath, mcp)!.region.keyPaths!.includes("mcpServers.serena"), "nothing carried");
+  assert.ok(
+    r.notes.some((n) => n === `cannot carry owned keys from a record that predates recorded values (${mcp}); uninstall + install to repair`),
+    JSON.stringify(r.notes),
+  );
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("the merge note never reports a negative disowned count", () => {
+  const { dir, statePath } = tmp();
+  install(mcpPayload(dir, ["recall", "serena"]), DATE, statePath);
+  const r = install(mcpPayload(dir, ["recall"]), DATE, statePath);
+  assert.ok(!r.notes.some((n) => /collided key/.test(n)), "no collided count at all: " + JSON.stringify(r.notes));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+type Removed = Array<{ path: string; key: string; outcome: string }>;
+
+test("removeOwned deletes a listed key from a config still in the payload and keeps the rest", () => {
+  const { dir, statePath } = tmp();
+  const mcp = join(dir, ".mcp.json");
+  install(mcpPayload(dir, ["recall", "serena"]), DATE, statePath);
+  const r = install(
+    mcpPayload(dir, ["recall"], { removeOwned: [{ path: mcp, keyPaths: ["mcpServers.serena"] }] } as Partial<Payload>),
+    DATE,
+    statePath,
+  );
+  assert.deepEqual(Object.keys(readJson(mcp).mcpServers!), ["recall"], "serena removed, recall kept");
+  assert.deepEqual((r as { removed?: Removed }).removed, [{ path: mcp, key: "mcpServers.serena", outcome: "removed" }]);
+  assert.deepEqual(entryFor(statePath, mcp)!.region.keyPaths, ["mcpServers.recall"]);
+  assert.ok(!r.notes.some((n) => /^carried /.test(n)), "a key listed for removal is never carried: " + JSON.stringify(r.notes));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("removeOwned leaves a key the user changed, unowned, and reports it as left", () => {
+  const { dir, statePath } = tmp();
+  const mcp = join(dir, ".mcp.json");
+  install(mcpPayload(dir, ["recall", "serena"]), DATE, statePath);
+  const onDisk = readJson(mcp);
+  onDisk.mcpServers!["serena"]!.command = "my-serena";
+  writeFileSync(mcp, JSON.stringify(onDisk, null, 2) + "\n", "utf8");
+  const r = install(
+    mcpPayload(dir, ["recall"], { removeOwned: [{ path: mcp, keyPaths: ["mcpServers.serena"] }] } as Partial<Payload>),
+    DATE,
+    statePath,
+  );
+  assert.equal(readJson(mcp).mcpServers!["serena"]!.command, "my-serena", "the user's entry stays");
+  assert.ok(!entryFor(statePath, mcp)!.region.keyPaths!.includes("mcpServers.serena"), "and is not owned");
+  assert.deepEqual((r as { removed?: Removed }).removed, [{ path: mcp, key: "mcpServers.serena", outcome: "left" }]);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("removeOwned deletes a file it empties only when conduct created it", () => {
+  // Created by conduct: the emptied file goes, with its record entry.
+  const a = tmp();
+  const mcpA = join(a.dir, ".mcp.json");
+  install(mcpPayload(a.dir, ["serena"]), DATE, a.statePath);
+  install(
+    { ...mcpPayload(a.dir, []), artifacts: [], removeOwned: [{ path: mcpA, keyPaths: ["mcpServers.serena"] }] } as Payload,
+    DATE,
+    a.statePath,
+  );
+  assert.ok(!existsSync(mcpA), "the created file is gone");
+  assert.equal(entryFor(a.statePath, mcpA), undefined, "and so is its entry");
+  rmSync(a.dir, { recursive: true, force: true });
+
+  // The user's own file: written back, never deleted.
+  const b = tmp();
+  const mcpB = join(b.dir, ".mcp.json");
+  writeFileSync(mcpB, "{}\n", "utf8");
+  install(mcpPayload(b.dir, ["serena"]), DATE, b.statePath);
+  install(
+    { ...mcpPayload(b.dir, []), artifacts: [], removeOwned: [{ path: mcpB, keyPaths: ["mcpServers.serena"] }] } as Payload,
+    DATE,
+    b.statePath,
+  );
+  assert.ok(existsSync(mcpB), "the user's file stays");
+  assert.equal(readJson(mcpB).mcpServers, undefined, "without serena");
+  rmSync(b.dir, { recursive: true, force: true });
+});
+
+test("removeOwned reports an absent key as `absent` and leaves an unparseable file alone", () => {
+  // Both configs leave the payload, so their entries are the seeded ones.
+  const { dir, statePath } = tmp();
+  const mcp = join(dir, ".mcp.json");
+  const other = join(dir, "other.json");
+  const p = mcpPayload(dir, ["serena"]);
+  p.artifacts.push({ ...p.artifacts[0]!, path: other });
+  install(p, DATE, statePath);
+  writeFileSync(mcp, '{"mcpServers": {}}\n', "utf8"); // the user removed serena by hand
+  writeFileSync(other, "{,}", "utf8"); // the user broke this one
+  const r = install(
+    {
+      ...mcpPayload(dir, []),
+      artifacts: [],
+      removeOwned: [
+        { path: mcp, keyPaths: ["mcpServers.serena"] },
+        { path: other, keyPaths: ["mcpServers.serena"] },
+      ],
+    } as Payload,
+    DATE,
+    statePath,
+  );
+  assert.deepEqual((r as { removed?: Removed }).removed, [
+    { path: mcp, key: "mcpServers.serena", outcome: "absent" },
+    { path: other, key: "mcpServers.serena", outcome: "unparseable" },
+  ]);
+  assert.deepEqual(entryFor(statePath, mcp)!.region.keyPaths, [], "an absent key leaves the record");
+  assert.equal(readFileSync(other, "utf8"), "{,}", "the unparseable file is untouched");
+  assert.deepEqual(entryFor(statePath, other)!.region.keyPaths, ["mcpServers.serena"], "and so is its entry");
+  rmSync(dir, { recursive: true, force: true });
+});
