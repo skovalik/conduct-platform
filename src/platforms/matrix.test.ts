@@ -26,3 +26,9 @@ test("every flagship has a harness and a path; nothing is excluded", () => {
   }
   assert.ok(renderMatrix().includes("Verification (honest, today)"));
 });
+
+test("the Google row claims only the floor conduct ships for Antigravity", () => {
+  const row = COVERAGE.find((r) => r.harness === "Antigravity CLI")!;
+  assert.equal(row.path, "floor-only");
+  assert.equal(row.verification, "docs-verified-runtime-pending");
+});

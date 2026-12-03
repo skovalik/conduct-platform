@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { substituteEmitted, formatFor } from "./generate.ts";
-import { emitHook, HOOK_CAPABLE_HARNESSES } from "./hooks.ts";
+import { emitHook, HOOK_CAPABLE_HARNESSES, sessionStartCommand } from "./hooks.ts";
 
 test("formatFor maps extensions to emit formats", () => {
   assert.equal(formatFor("AGENTS.md"), "markdown");
@@ -66,4 +66,15 @@ test("hook confidence: claude runtime-verified (marker-proof 2026-08-08); others
   );
   const cfg = emitHook("claude").config as { hooks: { SessionStart: Array<{ matcher: string }> } };
   assert.ok(cfg.hooks.SessionStart[0]!.matcher.includes("resume"), "resume sessions covered");
+});
+
+test("gemini hook uses Gemini CLI's nested shape and a match-all matcher", () => {
+  const cfg = emitHook("gemini", "x").config as {
+    hooks: { SessionStart: Array<{ matcher: string; hooks: Array<{ type: string; command: string }> }> };
+  };
+  const entry = cfg.hooks.SessionStart[0]!;
+  assert.equal(entry.matcher, "*", "lifecycle matchers are exact strings; * matches every start");
+  assert.deepEqual(entry.hooks, [{ type: "command", command: "x" }]);
+  assert.equal(sessionStartCommand(entry), "x");
+  assert.deepEqual(cfg, { hooks: { SessionStart: [{ matcher: "*", hooks: [{ type: "command", command: "x" }] }] } });
 });

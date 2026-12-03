@@ -10,8 +10,9 @@
 //
 // Honest fallback coverage: the owned fallback emits Codex natively (rules + MCP +
 // agents) and the AGENTS.md floor for every other harness. Antigravity is
-// floor-only by decision 13.12. Gemini-and-beyond RICH components depend on the
-// generator; if it dies, those harnesses get the AGENTS.md floor.
+// floor-only by decision 13.12. rulesync 16.x has no Gemini CLI target, so
+// Gemini's files are conduct-owned on both paths: a GEMINI.md that imports
+// AGENTS.md, and the accepted MCP servers in .gemini/settings.json.
 
 import { writeFileSync, mkdirSync, existsSync, readdirSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -19,6 +20,12 @@ import { runRulesync } from "./generate.ts";
 import { readCanonical, type Canonical } from "./emitters/canonical.ts";
 import { emitCodex } from "./emitters/codex.ts";
 import { emitAntigravity } from "./emitters/antigravity.ts";
+import {
+  emitGeminiMcpSettings,
+  GEMINI_IMPORT_STUB,
+  GEMINI_MD_PATH,
+  GEMINI_SETTINGS_PATH,
+} from "./emitters/gemini.ts";
 
 export interface EmitRealOptions {
   runner?: string; // override the rulesync runner (tests force a failure to exercise the fallback)
@@ -34,8 +41,7 @@ export interface EmitRealResult {
 function targetsFor(harness: string): string[] {
   if (harness === "claude") return ["claudecode", "agentsmd"];
   if (harness === "codex") return ["codexcli", "agentsmd"];
-  if (harness === "gemini") return ["geminicli", "agentsmd"];
-  return ["agentsmd"];
+  return ["agentsmd"]; // gemini included: its own files are written by conduct (see emitReal)
 }
 
 // Discover what the generator emitted: scan staging for text files, excluding the
@@ -112,6 +118,23 @@ export function emitReal(stagingRoot: string, harness: string, opts: EmitRealOpt
     const fb = ownedFallback(stagingRoot, harness, canonical);
     files = fb.files;
     notes.push(...fb.notes);
+  }
+
+  // Gemini CLI: conduct-owned on both paths, written after the try/catch so a
+  // generator run that wrote nothing still falls back first.
+  if (harness === "gemini") {
+    const stub = join(stagingRoot, GEMINI_MD_PATH);
+    writeAtomic(stub, GEMINI_IMPORT_STUB);
+    files.push(stub);
+    const settings = emitGeminiMcpSettings(readCanonical(join(stagingRoot, ".rulesync")));
+    if (settings) {
+      const p = join(stagingRoot, GEMINI_SETTINGS_PATH);
+      writeAtomic(p, JSON.stringify(settings, null, 2) + "\n");
+      files.push(p);
+    }
+    notes.push(
+      `owned Gemini files: GEMINI.md imports AGENTS.md; ${settings ? Object.keys(settings.mcpServers).length : 0} MCP server(s)`,
+    );
   }
 
   return { files: [...new Set(files)], usedFallback, notes };

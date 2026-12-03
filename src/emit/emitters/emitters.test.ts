@@ -52,3 +52,35 @@ test("readCanonical reads the real .rulesync, frontmatter stripped", () => {
   assert.ok(c.mcpServers.recall, "mcp servers read");
   assert.ok(c.subagents.some((s) => s.name === "deep-research"), "subagent read");
 });
+
+// --- item 1: Gemini CLI gets conduct-owned files (rulesync 16.x has no Gemini CLI target) ---
+
+test("gemini MCP settings: no type key; null when there are no servers", async () => {
+  const g = await import("./gemini.ts");
+  const withEnv: Canonical = {
+    ...synthetic,
+    mcpServers: {
+      recall: { type: "stdio", command: "recall", args: [] },
+      voice: { type: "stdio", command: "voice-mcp", args: ["--x"], env: { VOICE_HOME: "/v" } },
+    },
+  };
+  assert.deepEqual(g.emitGeminiMcpSettings(withEnv), {
+    mcpServers: {
+      recall: { command: "recall", args: [] },
+      voice: { command: "voice-mcp", args: ["--x"], env: { VOICE_HOME: "/v" } },
+    },
+  });
+  assert.equal(g.emitGeminiMcpSettings({ ...synthetic, mcpServers: {} }), null);
+});
+
+test("importsAgentsMd ignores imports inside backticks", async () => {
+  const { importsAgentsMd } = await import("./gemini.ts");
+  assert.equal(importsAgentsMd("@./AGENTS.md\n"), true);
+  assert.equal(importsAgentsMd("see @AGENTS.md\n"), true);
+  assert.equal(importsAgentsMd("```\n@./AGENTS.md\n```\n"), false, "a fenced block is not an import");
+  assert.equal(importsAgentsMd("`@./AGENTS.md`"), false, "an inline code span is not an import");
+  assert.equal(importsAgentsMd("`x`@./AGENTS.md"), false, "an @ touching a code span has a neighbor");
+  assert.equal(importsAgentsMd("a @./AGENTS.md"), false, "a non-breaking space is not Gemini CLI whitespace");
+  // Concatenated so the repo-hygiene scan does not read the source as an address.
+  assert.equal(importsAgentsMd("mail me" + "@" + "AGENTS.md"), false, "an @ inside a word is not an import");
+});

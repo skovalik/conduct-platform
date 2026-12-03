@@ -6,7 +6,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { emitReal } from "./emit-real.ts";
@@ -47,3 +47,21 @@ test("emitReal fallback gives the AGENTS.md floor for a non-Codex harness", () =
   rmSync(dir, { recursive: true, force: true });
 });
 
+
+test("emitReal writes the GEMINI.md stub and the MCP settings on the fallback path", () => {
+  const dir = stageRulesync();
+  const r = emitReal(dir, "gemini", { runner: FAIL_RUNNER });
+  assert.equal(r.usedFallback, true);
+  const stub = join(dir, "GEMINI.md");
+  const settings = join(dir, ".gemini", "settings.json");
+  assert.equal(readFileSync(stub, "utf8"), "@./AGENTS.md\n", "the one-line import stub");
+  assert.deepEqual(JSON.parse(readFileSync(settings, "utf8")), {
+    mcpServers: { recall: { command: "recall", args: [] } },
+  });
+  assert.ok(r.files.includes(stub) && r.files.includes(settings), "both are emitted files");
+  assert.ok(
+    r.notes.includes("owned Gemini files: GEMINI.md imports AGENTS.md; 1 MCP server(s)"),
+    JSON.stringify(r.notes),
+  );
+  rmSync(dir, { recursive: true, force: true });
+});

@@ -25,6 +25,8 @@ The same sample source (one rule carrying a `{{USER_NAME}}` token, one command,
 one MCP server, one subagent) was emitted through both rulesync 8.29.0 and
 ai-rulez 4.4.1, targeting Codex and Gemini.
 
+2026-12-02: the spike's Gemini rows below are history. rulesync 16.x has no Gemini CLI target, so conduct writes Gemini CLI's files itself (see "Emission targets").
+
 | Axis | rulesync 8.29 | ai-rulez 4.4 |
 |---|---|---|
 | `{{token}}` passthrough (tokenize-last viability) | survives verbatim | survives verbatim |
@@ -148,7 +150,7 @@ This test must exist and pass before any emitter is marked done.
 | Target | Rules | MCP | Commands | Subagents |
 |---|---|---|---|---|
 | Codex | `AGENTS.md` | `.codex/config.toml` | simulated (degrade) | `.codex/agents/*.toml` |
-| Gemini | `GEMINI.md` | `.gemini/settings.json` | `.gemini/commands/*.toml` | `.gemini/agents/*.md` |
+| Gemini | `AGENTS.md` (through the `GEMINI.md` import) | `.gemini/settings.json` | none | none |
 | AGENTS.md floor | `AGENTS.md` | none (floor is rules-only) | simulated (degrade) | simulated (degrade) |
 | Claude (home) | `CLAUDE.md` | `.mcp.json` | `.claude/commands/*.md` | `.claude/agents/*.md` |
 
@@ -163,4 +165,6 @@ merged into the harness hook config so it never clobbers a file that also holds
 other settings. Every other harness gets the AGENTS.md banner. The launcher's
 reminder logic is runtime-verified (it fires only when a rules file still has an
 unfilled token); the actual per-harness SessionStart firing past Claude is
-docs-level until the first user runs it.
+docs-level until the first user runs it. One exception: the Codex entry in
+`.codex/hooks.json` is written flat, while Codex reads each entry as a matcher
+group with a nested `hooks` list, so Codex never runs it. A fix is planned.

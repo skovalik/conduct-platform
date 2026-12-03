@@ -1118,3 +1118,74 @@ test("an upgrade names an unaccepted server, never starts it, and uninstall remo
   rmSync(dest, { recursive: true, force: true });
   rmSync(pkg, { recursive: true, force: true });
 });
+
+// --- item 1: Gemini CLI loads the rules through a GEMINI.md import ---
+
+function geminiBase(dest: string, extra: Record<string, unknown> = {}) {
+  return {
+    root: dest, scope: "project" as const, harness: "gemini", tokenMap: TOKENS,
+    tiers: ["core" as const], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath: join(dest, "_state.json"), emitRunner: FAIL_RUNNER, verifyMcp: false,
+    ...extra,
+  };
+}
+
+test("gemini install: the stub, accepted MCP and a nested hook land; no unwired note", () => {
+  const dest = destDir();
+  const r = runSetup({ ...geminiBase(dest, { hook: true }), acceptedTools: ["recall"] });
+  assert.ok(r.verify?.allPass, "green: " + JSON.stringify(r.verify?.checks));
+  assert.equal(readFileSync(join(dest, "GEMINI.md"), "utf8").trim(), "@./AGENTS.md");
+  const cfg = JSON.parse(readFileSync(join(dest, ".gemini", "settings.json"), "utf8"));
+  assert.deepEqual(Object.keys(cfg.mcpServers), ["recall"], "the accepted server is wired");
+  assert.equal(cfg.mcpServers.recall.type, undefined, "Gemini CLI entries carry no type key");
+  assert.equal(cfg.hooks.SessionStart[0].matcher, "*");
+  assert.equal(cfg.hooks.SessionStart[0].hooks[0].type, "command");
+  assert.ok(!r.notes.some((n) => /not wired in the gemini fallback/.test(n)), JSON.stringify(r.notes));
+  assert.ok(r.notes.some((n) => /^hook: native SessionStart wired \(gemini\)/.test(n)), JSON.stringify(r.notes));
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("gemini install over a user's own GEMINI.md merges the import line; uninstall removes only it", () => {
+  const dest = destDir();
+  const gem = join(dest, "GEMINI.md");
+  writeFileSync(gem, "# Mine\n\nMy notes.\n", "utf8");
+  const r = runSetup({ ...geminiBase(dest), acceptedTools: [] });
+  assert.ok(r.verify?.allPass, "green: " + JSON.stringify(r.verify?.checks));
+  const after = readFileSync(gem, "utf8");
+  assert.ok(after.startsWith("# Mine\n\nMy notes.\n") && after.includes("@./AGENTS.md"), after);
+  runVerb("uninstall", geminiBase(dest));
+  assert.equal(readFileSync(gem, "utf8").trimEnd(), "# Mine\n\nMy notes.", "only our line left");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("gemini install over a GEMINI.md that already imports AGENTS.md adds nothing; uninstall leaves it intact", () => {
+  const dest = destDir();
+  const gem = join(dest, "GEMINI.md");
+  const mine = "# Mine\n\n@./AGENTS.md\n";
+  writeFileSync(gem, mine, "utf8");
+  const r = runSetup({ ...geminiBase(dest), acceptedTools: [] });
+  assert.ok(r.verify?.allPass, "green: " + JSON.stringify(r.verify?.checks));
+  assert.equal(readFileSync(gem, "utf8"), mine, "byte-identical after install");
+  assert.ok(r.notes.includes("gemini: your GEMINI.md already imports AGENTS.md; nothing added"), JSON.stringify(r.notes));
+  runVerb("uninstall", geminiBase(dest));
+  assert.equal(readFileSync(gem, "utf8"), mine, "byte-identical after uninstall");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("an update over conduct's own gemini install keeps the stub owned and adds no 'already imports' note", () => {
+  const dest = destDir();
+  const gem = join(dest, "GEMINI.md");
+  runSetup({ ...geminiBase(dest), acceptedTools: [] });
+  assert.equal(readFileSync(gem, "utf8").trim(), "@./AGENTS.md");
+  const u = runVerb("update", geminiBase(dest));
+  assert.deepEqual(u.errors, []);
+  assert.equal(readFileSync(gem, "utf8").trim(), "@./AGENTS.md", "the stub is still the stub");
+  assert.ok(!u.notes.some((n) => /already imports AGENTS\.md/.test(n)), JSON.stringify(u.notes));
+  assert.ok(
+    u.op?.record?.artifacts.some((a) => a.path === gem && a.region.recordedText === "@./AGENTS.md"),
+    "the record still owns the stub",
+  );
+  runVerb("uninstall", geminiBase(dest));
+  assert.ok(!existsSync(gem), "uninstall removes the file conduct created");
+  rmSync(dest, { recursive: true, force: true });
+});

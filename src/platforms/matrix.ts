@@ -5,6 +5,10 @@
 // only Claude Code is runtime-verified here (the one harness installed locally).
 // Codex and Antigravity are docs-verified pending the first user; the smaller
 // flagships are docs-only, single-source. Nothing claims more than it has earned.
+// Google's current harness is Antigravity, which reads the AGENTS.md floor
+// natively per its docs; conduct emits nothing richer for it (decision 13.12),
+// so its row claims the floor only. Gemini CLI (enterprise licenses and paid
+// API keys) is covered in docs/coverage.md.
 
 export type VerificationState =
   | "runtime-verified"
@@ -28,7 +32,8 @@ export interface FlagshipRow {
 export const COVERAGE: FlagshipRow[] = [
   { flagship: "Anthropic Claude", harness: "Claude Code", path: "home-native", verification: "runtime-verified" },
   { flagship: "OpenAI GPT", harness: "Codex CLI", path: "native-priority", verification: "docs-verified-runtime-pending" },
-  { flagship: "Google Gemini", harness: "Antigravity CLI", path: "native-priority", verification: "docs-verified-runtime-pending" },
+  // floor-only: Antigravity reads AGENTS.md natively per its docs; conduct emits nothing richer (decision 13.12).
+  { flagship: "Google Gemini", harness: "Antigravity CLI", path: "floor-only", verification: "docs-verified-runtime-pending" },
   { flagship: "xAI Grok", harness: "Grok CLI", path: "floor-plus-generator", verification: "docs-only-not-run" },
   { flagship: "Mistral", harness: "Mistral Vibe", path: "floor-plus-generator", verification: "docs-only-not-run" },
   { flagship: "Alibaba Qwen", harness: "Qwen Code", path: "floor-plus-generator", verification: "docs-only-not-run" },

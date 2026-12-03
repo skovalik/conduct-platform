@@ -7,10 +7,17 @@ The honesty rule behind this table: a stamp claims exactly what was verified, no
 | Harness | Rules | MCP wiring | SessionStart hook | Commands / subagents | Stamp |
 |---|---|---|---|---|---|
 | Claude Code (`claude`) | native (generator) or AGENTS.md floor (fallback) | `.mcp.json` (generator path), accepted servers only | `.claude/settings.json`, launcher in `.conduct-platform/hooks/` | generator path | **runtime-verified**: real installs, both profiles, at the real CLI; live MCP handshakes; the hook proven FIRING in a real session (marker test), not just written |
-| Codex (`codex`) | native via the owned emitter, even with the generator down | `.codex/config.toml`, accepted servers only | `.codex/hooks.json` | owned emitter (rules, MCP, agents) | **docs-level**: the owned emitter is unit-tested and its output shape follows the docs; no live Codex run yet |
-| Gemini (`gemini`) | generator | `.gemini/settings.json` | `.gemini/settings.json` (merged, never overwritten) | generator | **docs-level**: generator emission verified; no live Gemini run yet |
-| Antigravity | AGENTS.md floor only (by decision) | none | AGENTS.md banner | none | **floor** |
+| Codex (`codex`) | native via the owned emitter, even with the generator down | `.codex/config.toml`, accepted servers only | `.codex/hooks.json`, but the entry is written flat, and Codex reads each entry as a matcher group with a nested `hooks` list, so Codex never runs it; a fix is planned | owned emitter (rules, MCP, agents) | **docs-level**: the owned emitter is unit-tested, and its rules and MCP output follow the docs; the hook entry does not (see the hook column); no live Codex run yet |
+| Gemini CLI (`gemini`) | `AGENTS.md`, through a one-line `GEMINI.md` that imports it | accepted servers in `.gemini/settings.json` | `.gemini/settings.json`, Gemini CLI's nested shape (merged, never overwritten) | none | **docs-level**: conduct writes these files itself on both paths (rulesync 16.x has no Gemini CLI target); the import and folder-trust behavior come from Gemini CLI's source; no live Gemini CLI run yet |
+| Antigravity | the `AGENTS.md` floor, read natively (by decision, nothing richer); CI keeps it under Antigravity's 24,000-byte rule-file limit | none | AGENTS.md banner | none | **floor** |
 | Everything else (Cursor, Cline, opencode, any AGENTS.md reader) | AGENTS.md floor | none (the floor has no MCP) | AGENTS.md banner | none | **floor** |
+
+Notes on the Google rows:
+
+1. Since 2026-06-18, Gemini CLI serves only Gemini Code Assist Standard and Enterprise licenses and paid Gemini API keys. Google's current harness is Antigravity.
+2. Gemini CLI turns folder trust on by default. Until the user trusts the folder (Gemini CLI asks on the first interactive run), it loads neither the `GEMINI.md` stub nor `.gemini/settings.json`, so the rules, the hook and MCP all wait for trust. This comes from Gemini CLI's source and is not runtime-verified.
+3. A `GEMINI.md` that already imports `AGENTS.md` is left as it is. A user whose own `context.fileName` setting lists `AGENTS.md` gets the rules twice.
+4. Antigravity also reads `GEMINI.md`. Its docs do not say whether both files load or which one wins, so a project opened in both Gemini CLI and Antigravity is UNVERIFIED on Antigravity.
 
 Profile coverage: both install profiles run on every harness above; the enterprise settings fragment (telemetry and feedback flows off, MCP set pinned, web tools ask-first) is written for Claude Code only today, and the generated disclosure sheet says so per harness rather than overstating.
 

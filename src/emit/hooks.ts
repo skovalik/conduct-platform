@@ -75,21 +75,25 @@ function codexHook(command: string): HookEmit {
 }
 
 // Gemini: hooks live in settings.json (which also holds MCP), so the orchestrator
-// MERGES this in rather than overwriting. Docs-level here.
+// MERGES this in rather than overwriting. Gemini CLI's shape nests the command
+// under `hooks[]`, like Claude's, and its lifecycle matchers are exact strings
+// (a regex-style "startup|resume|clear" never matches), so "*" matches every
+// session start. Docs-level here, checked against Gemini CLI's hook planner.
 function geminiHook(command: string): HookEmit {
   return {
     harness: "gemini",
     supportsHooks: true,
     confidence: "docs-level",
     configPath: ".gemini/settings.json",
-    config: { hooks: { SessionStart: [{ matcher: "startup|resume|clear", command }] } },
+    config: { hooks: { SessionStart: [{ matcher: "*", hooks: [{ type: "command", command }] }] } },
   };
 }
 
-// SessionStart entries nest the command under `hooks[0]` for Claude but carry it
-// flat for Codex/Gemini (see the three shapes above). The two shapes never
-// collide (Claude entries have no top-level `command`; Codex/Gemini have no
-// nested `hooks[]`), so one accessor covers every harness's launcher read-back.
+// SessionStart entries nest the command under `hooks[0]` for Claude and Gemini
+// but carry it flat for Codex (see the three shapes above); older Gemini installs
+// carry it flat too. The two shapes never collide (nested entries have no
+// top-level `command`; flat ones have no nested `hooks[]`), so one accessor
+// covers every harness's launcher read-back.
 export function sessionStartCommand(
   entry: { command?: string; hooks?: Array<{ command?: string }> } | undefined,
 ): string | undefined {

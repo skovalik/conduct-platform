@@ -29,6 +29,7 @@ import { tmpdir } from "node:os";
 import { join, relative, dirname } from "node:path";
 import { emitReal } from "../emit/emit-real.ts";
 import { emitHook, sessionStartCommand, AGENTS_BANNER } from "../emit/hooks.ts";
+import { GEMINI_MD_PATH, importsAgentsMd } from "../emit/emitters/gemini.ts";
 import { formatFor, substituteEmitted } from "../emit/generate.ts";
 import { readCanonical } from "../emit/emitters/canonical.ts";
 import {
@@ -409,6 +410,22 @@ export function runSetup(input: SetupInput): SetupReport {
       notes.push(`mcp: no server accepted; ${relative(staging, f).replace(/\\/g, "/")} not written`);
     }
 
+    // Gemini: a GEMINI.md the user already has that imports AGENTS.md gets
+    // nothing added. Merging our identical line would record it as ours (the
+    // markdown merge reports "unchanged" for text already present), so
+    // uninstall would remove the user's own line; a different spelling would
+    // import AGENTS.md twice. An entry in the prior record means the file is
+    // conduct's own or holds conduct's region: then the update proceeds as usual.
+    if (input.harness === "gemini") {
+      const destGemini = join(dest, GEMINI_MD_PATH);
+      const recorded = priorRec?.artifacts.some((a) => a.path === destGemini) ?? false;
+      if (!recorded && existsSync(destGemini) && importsAgentsMd(readFileSync(destGemini, "utf8"))) {
+        const stagedGemini = join(staging, GEMINI_MD_PATH);
+        emit.files = emit.files.filter((f) => f !== stagedGemini);
+        notes.push("gemini: your GEMINI.md already imports AGENTS.md; nothing added");
+      }
+    }
+
     // 3a. enterprise + claude: the DETERMINISTIC half of the boundary. The
     // judgment rules are advisory; this fragment is what the harness enforces:
     // vendor-bound feedback and telemetry flows off, the project MCP set pinned
@@ -451,9 +468,10 @@ export function runSetup(input: SetupInput): SetupReport {
       );
     }
 
-    // Honesty: a non-Codex fallback is the AGENTS.md floor only, so any accepted
-    // MCP tools were written to the staged mcp.json but not emitted. Say so.
-    if (emit.usedFallback && input.harness !== "codex") {
+    // Honesty: a fallback other than Codex's and Gemini's is the AGENTS.md floor
+    // only, so any accepted MCP tools were written to the staged mcp.json but not
+    // emitted. Say so. (Gemini's MCP settings are conduct-owned on both paths.)
+    if (emit.usedFallback && input.harness !== "codex" && input.harness !== "gemini") {
       const mcpAccepted = accepted.filter((n) =>
         MANIFEST.some((e) => e.name === n && e.install.method === "mcp"),
       );
