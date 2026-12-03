@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { parse as parseToml } from "smol-toml";
 import { mergeJsonAddOnly, mergeJsonWithRecord, removeJsonKeys } from "./json.ts";
 import { mergeTomlAddOnly, removeTomlKeys } from "./toml.ts";
+import { deepMergeRecorded } from "./deep-merge.ts";
 
 interface McpJson {
   mcpServers?: Record<string, unknown>;
@@ -109,4 +110,27 @@ test("without recorded values the merge stays strictly add-only", () => {
   assert.deepEqual(r.collisions, ["x"]);
   assert.deepEqual(r.replacedKeys, []);
   assert.equal((JSON.parse(r.merged) as { x: string }).x, "whatever");
+});
+
+// Task 4 (pins fact X7): an update compares the recorded SessionStart array by
+// value. The old flat Codex entry, untouched, is replaced by the nested one; an
+// array the user added to is a collision and stays as it is.
+const FLAT = [{ command: "launch" }];
+const NESTED = [{ matcher: "startup|resume|clear|compact", hooks: [{ type: "command", command: "launch" }] }];
+
+test("an unchanged old flat Codex SessionStart entry is replaced by the nested one on update", () => {
+  const target = { hooks: { SessionStart: structuredClone(FLAT) } };
+  const out = { added: [] as string[], replaced: [] as string[], collisions: [] as string[] };
+  deepMergeRecorded(target, { hooks: { SessionStart: NESTED } }, { hooks: { SessionStart: FLAT } }, "", out);
+  assert.deepEqual(out.replaced, ["hooks.SessionStart"]);
+  assert.deepEqual(target.hooks.SessionStart, NESTED);
+});
+
+test("a Codex SessionStart array the user added to is a collision and stays the user's", () => {
+  const users = [...structuredClone(FLAT), { command: "users-extra" }];
+  const target = { hooks: { SessionStart: structuredClone(users) } };
+  const out = { added: [] as string[], replaced: [] as string[], collisions: [] as string[] };
+  deepMergeRecorded(target, { hooks: { SessionStart: NESTED } }, { hooks: { SessionStart: FLAT } }, "", out);
+  assert.deepEqual(out.collisions, ["hooks.SessionStart"]);
+  assert.deepEqual(target.hooks.SessionStart, users);
 });

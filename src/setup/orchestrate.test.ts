@@ -470,10 +470,11 @@ test("hook: codex uninstall keeps the launcher while a SessionStart entry still 
   };
   runVerb("install", base);
   const cfgPath = join(dest, ".codex", "hooks.json");
-  // Codex's SessionStart entries carry `command` flat (no nested `hooks[]`); the
-  // user's extra entry inside our owned array must still keep the launcher.
+  // Codex's SessionStart entries nest their handlers under `hooks[]`, as Codex
+  // reads them; the user's extra entry inside our owned array must still keep
+  // the launcher.
   const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
-  cfg.hooks.SessionStart.push({ command: "users-extra" });
+  cfg.hooks.SessionStart.push({ matcher: "startup", hooks: [{ type: "command", command: "users-extra" }] });
   writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
   const un = runVerb("uninstall", base);
   assert.ok(existsSync(join(dest, ".conduct-platform", "hooks", "run-hook.cmd")), "launcher kept");
@@ -1292,5 +1293,38 @@ for (const [label, edit] of INDEX_EDITS) test(`an edited memory index (${label})
 
   const doc = runVerb("doctor", base);
   assert.ok(doc.verify?.allPass, "doctor: " + JSON.stringify(doc.verify?.checks));
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("hook: a codex install writes the nested SessionStart shape and names Codex's trust steps", async () => {
+  const { CODEX_TRUST_NOTE } = (await import("../emit/hooks.ts")) as { CODEX_TRUST_NOTE?: string };
+  const dest = destDir();
+  const r = runSetup({
+    root: dest, scope: "project", harness: "codex", tokenMap: TOKENS, tiers: ["core"],
+    committedAt: "2026-06-16", packageRoot: REPO, statePath: join(dest, "_state.json"),
+    emitRunner: FAIL_RUNNER, hook: true, verifyMcp: false, acceptedTools: [],
+  });
+  const cfg = JSON.parse(readFileSync(join(dest, ".codex", "hooks.json"), "utf8"));
+  const entry = cfg.hooks.SessionStart[0];
+  assert.equal(entry.hooks?.[0]?.type, "command", JSON.stringify(entry));
+  assert.ok(entry.hooks[0].command.includes("run-hook.cmd"), JSON.stringify(entry));
+  assert.equal(entry.command, undefined, "no top-level command");
+  const wired = r.notes.findIndex((n) => /^hook: native SessionStart wired \(codex\)/.test(n));
+  assert.ok(wired >= 0, JSON.stringify(r.notes));
+  assert.ok(CODEX_TRUST_NOTE, "CODEX_TRUST_NOTE is exported");
+  assert.equal(r.notes[wired + 1], CODEX_TRUST_NOTE, "the trust note follows the wired note");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("hook: the codex trust note is not pushed for claude", async () => {
+  const { CODEX_TRUST_NOTE } = (await import("../emit/hooks.ts")) as { CODEX_TRUST_NOTE?: string };
+  const dest = destDir();
+  const r = runSetup({
+    root: dest, scope: "project", harness: "claude", tokenMap: TOKENS, tiers: ["core"],
+    committedAt: "2026-06-16", packageRoot: REPO, statePath: join(dest, "_state.json"),
+    emitRunner: FAIL_RUNNER, hook: true, verifyMcp: false, acceptedTools: [],
+  });
+  assert.ok(CODEX_TRUST_NOTE, "CODEX_TRUST_NOTE is exported");
+  assert.ok(!r.notes.includes(CODEX_TRUST_NOTE), JSON.stringify(r.notes));
   rmSync(dest, { recursive: true, force: true });
 });

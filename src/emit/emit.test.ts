@@ -78,3 +78,14 @@ test("gemini hook uses Gemini CLI's nested shape and a match-all matcher", () =>
   assert.equal(sessionStartCommand(entry), "x");
   assert.deepEqual(cfg, { hooks: { SessionStart: [{ matcher: "*", hooks: [{ type: "command", command: "x" }] }] } });
 });
+
+test("codex hook uses the nested shape Codex reads, with an exact source list", () => {
+  const cfg = emitHook("codex", "x").config as {
+    hooks: { SessionStart: Array<{ matcher?: string; command?: string; hooks?: Array<{ type: string; command: string }> }> };
+  };
+  const entry = cfg.hooks.SessionStart[0]!;
+  assert.equal(entry.matcher, "startup|resume|clear|compact", "an Exact list: matches those four, not fork");
+  assert.deepEqual(entry.hooks, [{ type: "command", command: "x" }]);
+  assert.equal(entry.command, undefined, "no flat command: Codex runs only a group's nested handlers");
+  assert.equal(sessionStartCommand(entry), "x");
+});

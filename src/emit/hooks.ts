@@ -7,8 +7,9 @@
 // orchestrator installs the launcher and passes its command in here.
 //
 // Honesty: only the Claude Code shape is runtime-verifiable on this machine. The
-// Codex and Gemini hook shapes are docs-level until the first user runs them
-// (plan section 5 matrix); they are marked accordingly in the confidence stamp.
+// Codex and Gemini hook shapes are checked against each harness's source but
+// stay docs-level until the first user runs them (plan section 5 matrix); they
+// are marked accordingly in the confidence stamp.
 
 export const HOOK_CAPABLE_HARNESSES = new Set(["claude", "codex", "gemini"]);
 
@@ -63,16 +64,32 @@ function claudeHook(command: string): HookEmit {
 }
 
 // Codex: a separate hooks.json (not config.toml, so it never collides with the
-// MCP config). Docs-level until the first user runs it.
+// MCP config). Codex reads project hooks from `.codex/hooks.json`, only in a
+// project the user trusts, and runs a non-managed hook only after the user
+// trusts it in /hooks (codex-rs/hooks/src/engine/discovery.rs:393-397, 955-962,
+// 1076-1091). Each matcher group carries its handlers in a nested `hooks`
+// array (discovery.rs:646-654); the flat `{ command }` entry conduct used to
+// write had no handlers, so nothing ran. A matcher of only letters, digits,
+// `_` and `|` is an exact list, so this one matches those four sources and
+// not `fork`. Source-level (Codex at 39b9b74e); docs-level until a user runs it.
 function codexHook(command: string): HookEmit {
   return {
     harness: "codex",
     supportsHooks: true,
     confidence: "docs-level",
     configPath: ".codex/hooks.json",
-    config: { hooks: { SessionStart: [{ command }] } },
+    config: {
+      hooks: {
+        SessionStart: [{ matcher: "startup|resume|clear|compact", hooks: [{ type: "command", command }] }],
+      },
+    },
   };
 }
+
+// Codex runs a project hook only after two steps of the user's own; conduct
+// never writes Codex's trust state. Pushed after the wired note on codex.
+export const CODEX_TRUST_NOTE =
+  "hook: Codex runs it only after you trust this project folder in Codex and then review and trust the hook in /hooks.";
 
 // Gemini: hooks live in settings.json (which also holds MCP), so the orchestrator
 // MERGES this in rather than overwriting. Gemini CLI's shape nests the command
@@ -89,11 +106,11 @@ function geminiHook(command: string): HookEmit {
   };
 }
 
-// SessionStart entries nest the command under `hooks[0]` for Claude and Gemini
-// but carry it flat for Codex (see the three shapes above); older Gemini installs
-// carry it flat too. The two shapes never collide (nested entries have no
-// top-level `command`; flat ones have no nested `hooks[]`), so one accessor
-// covers every harness's launcher read-back.
+// SessionStart entries nest the command under `hooks[0]` on every harness (see
+// the three shapes above); older Codex and Gemini installs carry it flat. The
+// two shapes never collide (nested entries have no top-level `command`; flat
+// ones have no nested `hooks[]`), so one accessor covers every harness's
+// launcher read-back, old installs included.
 export function sessionStartCommand(
   entry: { command?: string; hooks?: Array<{ command?: string }> } | undefined,
 ): string | undefined {

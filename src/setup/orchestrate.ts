@@ -28,7 +28,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, relative, dirname } from "node:path";
 import { emitReal } from "../emit/emit-real.ts";
-import { emitHook, sessionStartCommand, AGENTS_BANNER } from "../emit/hooks.ts";
+import { emitHook, sessionStartCommand, AGENTS_BANNER, CODEX_TRUST_NOTE } from "../emit/hooks.ts";
 import { GEMINI_IMPORT_STUB, GEMINI_MD_PATH, importsAgentsMd } from "../emit/emitters/gemini.ts";
 import { formatFor, substituteEmitted } from "../emit/generate.ts";
 import { readCanonical } from "../emit/emitters/canonical.ts";
@@ -691,6 +691,7 @@ export function runSetup(input: SetupInput): SetupReport {
         notes.push(
           `hook: native SessionStart wired (${input.harness}); launcher at .conduct-platform/hooks (${hookIntent.confidence}).`,
         );
+        if (input.harness === "codex") notes.push(CODEX_TRUST_NOTE);
       } else if (entry?.standingConflict) {
         notes.push(
           `hook: NOT wired: ${hookIntent.destCfgPath} could not be merged (standing conflict); repair the file, then resume.`,
