@@ -299,6 +299,29 @@ export function install(
         );
       }
       const owned = ownedAfterCollisions([...newPaths, ...carried], r.collisions);
+      // Conduct never edits inside an entry it does not own. Each desired path a
+      // collision disowned that was on disk before the merge goes back to its
+      // value before the merge, so keys the merge added or repaired inside the
+      // user's entry never reach the file. The value comes from a fresh parse of
+      // the existing text, used only for this.
+      const before = parseConfig(pa.format, existing) ?? {};
+      const putBack = newPaths.filter((k) => !owned.includes(k) && valueAtPath(before, k) !== undefined);
+      const underPutBack = (key: string): boolean =>
+        putBack.some((k) => key === k || key.startsWith(k + "."));
+      const addedKeys = r.addedKeys.filter((k) => !underPutBack(k));
+      const replacedKeys = r.replacedKeys.filter((k) => !underPutBack(k));
+      if (putBack.length > 0) {
+        const mergedObj = parseConfig(pa.format, r.merged) ?? {};
+        // The value is written as parsed, never cloned: structuredClone turns
+        // smol-toml's TomlDate into a plain Date, which writes a different value.
+        for (const k of putBack) setPath(mergedObj, k, valueAtPath(before, k));
+        merged = serializeConfig(pa.format, mergedObj);
+      }
+      // "Nothing changed" comes from the merge outcome, never from comparing
+      // serializations (smol-toml writes sub-tables after plain values, so key
+      // order alone would read as a change). With nothing added or repaired, the
+      // existing bytes stay, formatting and TOML comments included.
+      if (existing.trim() !== "" && addedKeys.length === 0 && replacedKeys.length === 0) merged = existing;
       const carriedOwned = carried.filter((k) => owned.includes(k));
       // Counted over the new paths only, so the note never prints a negative.
       const disownedCount = newPaths.length - ownedAfterCollisions(newPaths, r.collisions).length;
@@ -310,9 +333,9 @@ export function install(
         recordedJson,
         hash: hashCanonical(JSON.stringify(pa.json ?? {})),
       };
-      const repaired = r.replacedKeys.length ? `, repaired ${r.replacedKeys.length} owned` : "";
+      const repaired = replacedKeys.length ? `, repaired ${replacedKeys.length} owned` : "";
       const disowned = disownedCount ? `, ${disownedCount} collided key(s) stay the user's` : "";
-      notes.push(`${cs}: merged ${r.addedKeys.length} ${pa.format} key(s)${repaired}${disowned} into ${pa.path}`);
+      notes.push(`${cs}: merged ${addedKeys.length} ${pa.format} key(s)${repaired}${disowned} into ${pa.path}`);
       if (carriedOwned.length > 0) {
         notes.push(
           `carried ${carriedOwned.length} owned key(s) no longer shipped in ${pa.path}; uninstall still removes them: ${carriedOwned.slice(0, 3).join(", ")}`,

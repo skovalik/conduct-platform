@@ -11,11 +11,13 @@ import {
   readFileSync,
   existsSync,
   rmSync,
+  mkdirSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { install, uninstall, type Payload } from "./lifecycle.ts";
 import { readState, writeState, SCHEMA_VERSION } from "./install-state.ts";
+import { parse as parseToml } from "smol-toml";
 
 const DATE = "2026-06-16";
 const REGION = "## Operating Rules\n\nPlan before code. Verify your theories.";
@@ -997,5 +999,128 @@ test("F2: a record from before separators keeps a CRLF file's line endings", () 
   dropSeparator(statePath);
   uninstall(dir, "claude", {}, statePath);
   assert.equal(readFileSync(p, "utf8"), seed);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------- F3: a config entry a collision made the user's (the smoke test's F3) ----------
+
+function cfgPayload(
+  dir: string,
+  path: string,
+  format: "json" | "toml",
+  json: Record<string, unknown>,
+  keyPaths: string[],
+): Payload {
+  return {
+    harness: "claude",
+    scope: "project",
+    root: dir,
+    formatVersion: "0.0.0",
+    tokenMap: {},
+    artifacts: [{ path, format, json, jsonKeyPaths: keyPaths }],
+  };
+}
+
+const OURS = { mcpServers: { recall: { type: "stdio", command: "recall-mcp", args: [], env: {} } } };
+
+test("F3: install never edits into the user's own server entry; both verbs leave the file byte-identical", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, ".mcp.json");
+  const seed = JSON.stringify({ mcpServers: { recall: { command: "recall-mcp", args: ["--mine"] } } }, null, 4) + "\n";
+  writeFileSync(p, seed, "utf8");
+  const r = install(cfgPayload(dir, p, "json", OURS, ["mcpServers.recall"]), DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), seed, "byte-identical after install");
+  assert.deepEqual(r.collisions, ["mcpServers.recall.args"]);
+  const about = r.notes.filter((n) => n.includes(".mcp.json"));
+  assert.equal(about.length, 1, "one note for the file: " + JSON.stringify(r.notes));
+  assert.match(about[0]!, /merged 0 json key\(s\), 1 collided key\(s\) stay the user's/);
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), seed, "byte-identical after uninstall");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("F3: the same in .codex/config.toml, with an inline table before plain keys", () => {
+  const { dir, statePath } = tmp();
+  mkdirSync(join(dir, ".codex"));
+  const p = join(dir, ".codex", "config.toml");
+  const seed = '# my config\n[mcp_servers.recall]\nenv = { A = "1" }\ncommand = "recall-mcp"\nargs = ["--mine"]\n';
+  writeFileSync(p, seed, "utf8");
+  const ours = { mcp_servers: { recall: { command: "recall-mcp", args: [], env: {}, startup_timeout_sec: 30 } } };
+  install(cfgPayload(dir, p, "toml", ours, ["mcp_servers.recall"]), DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), seed, "byte-identical after install, comment kept");
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), seed, "byte-identical after uninstall");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("F3: beside a server conduct adds, the user's colliding entry is put back unchanged (JSON)", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, ".mcp.json");
+  const mine = { command: "recall-mcp", args: ["--mine"] };
+  const seed = JSON.stringify({ mcpServers: { recall: mine } }, null, 4) + "\n";
+  writeFileSync(p, seed, "utf8");
+  const ours = { mcpServers: { ...OURS.mcpServers, serena: { command: "serena" } } };
+  install(cfgPayload(dir, p, "json", ours, ["mcpServers.recall", "mcpServers.serena"]), DATE, statePath);
+  const mid = JSON.parse(readFileSync(p, "utf8"));
+  assert.deepEqual(mid.mcpServers.recall, mine, "the user's entry is untouched");
+  assert.deepEqual(mid.mcpServers.serena, { command: "serena" }, "conduct's server is added");
+  assert.deepEqual(readState(statePath).state.installs[0]!.artifacts[0]!.region.keyPaths, ["mcpServers.serena"]);
+  uninstall(dir, "claude", {}, statePath);
+  assert.deepEqual(JSON.parse(readFileSync(p, "utf8")), { mcpServers: { recall: mine } });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("F3: beside a server conduct adds, the user's colliding entry is put back unchanged (TOML, dates kept)", () => {
+  const { dir, statePath } = tmp();
+  mkdirSync(join(dir, ".codex"));
+  const p = join(dir, ".codex", "config.toml");
+  const seed = '[mcp_servers.recall]\ncommand = "recall-mcp"\nargs = ["--mine"]\nsince = 1979-05-27\nat = 07:32:00\n';
+  writeFileSync(p, seed, "utf8");
+  const ours = { mcp_servers: { recall: { command: "recall-mcp", args: [], env: {} }, serena: { command: "serena" } } };
+  install(cfgPayload(dir, p, "toml", ours, ["mcp_servers.recall", "mcp_servers.serena"]), DATE, statePath);
+  // Compare values, not text: smol-toml writes a local time back as
+  // 07:32:00.000 on any re-serialization. Each date is normalized to its
+  // constructor name and ISO string, so a TomlDate turned plain Date shows.
+  const norm = (o: Record<string, unknown>) =>
+    Object.fromEntries(
+      Object.entries(o).map(([k, v]) => [k, v instanceof Date ? v.constructor.name + ":" + v.toISOString() : v]),
+    );
+  const userEntry = (text: string) =>
+    norm((parseToml(text) as { mcp_servers: { recall: Record<string, unknown> } }).mcp_servers.recall);
+  const mid = readFileSync(p, "utf8");
+  assert.deepEqual(userEntry(mid), userEntry(seed), "the user's entry is untouched, dates included: " + JSON.stringify(mid));
+  assert.ok(mid.includes("[mcp_servers.serena]"), "conduct's server is added");
+  uninstall(dir, "claude", {}, statePath);
+  const after = readFileSync(p, "utf8");
+  assert.ok(!after.includes("serena"), "conduct's server is removed");
+  assert.deepEqual(userEntry(after), userEntry(seed));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("F3: an update with nothing new leaves a config file's bytes alone", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, ".mcp.json");
+  install(cfgPayload(dir, p, "json", OURS, ["mcpServers.recall"]), DATE, statePath);
+  const reformatted = JSON.stringify(JSON.parse(readFileSync(p, "utf8")), null, 4) + "\n"; // the user re-indents it
+  writeFileSync(p, reformatted, "utf8");
+  install(cfgPayload(dir, p, "json", OURS, ["mcpServers.recall"]), DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), reformatted);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("guard: a server conduct wired is still repaired on update", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, ".mcp.json");
+  install(cfgPayload(dir, p, "json", { mcpServers: { recall: { command: "old" } } }, ["mcpServers.recall"]), DATE, statePath);
+  const r = install(
+    cfgPayload(dir, p, "json", { mcpServers: { recall: { command: "new" } } }, ["mcpServers.recall"]),
+    DATE,
+    statePath,
+  );
+  assert.deepEqual(JSON.parse(readFileSync(p, "utf8")), { mcpServers: { recall: { command: "new" } } });
+  assert.ok(r.notes.some((n) => /repaired 1 owned/.test(n)), JSON.stringify(r.notes));
+  assert.deepEqual(readState(statePath).state.installs[0]!.artifacts[0]!.region.keyPaths, ["mcpServers.recall"]);
+  uninstall(dir, "claude", {}, statePath);
+  assert.ok(!existsSync(p), "uninstall deletes the file it created");
   rmSync(dir, { recursive: true, force: true });
 });
