@@ -94,7 +94,7 @@ function readText(rel: string): string | null {
 test("the scan fails closed on a bad file list", () => {
   const files = listFiles();
   assert.ok(files.length > 0, "git listed no files");
-  assert.ok(files.includes("payload/memory/MEMORY.md"), "payload/memory/MEMORY.md is not in the file list");
+  assert.ok(files.includes("scaffold/MEMORY.md"), "scaffold/MEMORY.md is not in the file list");
 });
 
 test("the detectors flag what they should and pass what they should", () => {
@@ -150,4 +150,26 @@ test("no tracked or unignored file holds a home path, phone number, stray email 
   }
   const msg = findings.map((f) => `${f.file}:${f.line} ${f.cls}`).join("\n");
   assert.equal(findings.length, 0, `hygiene findings (${findings.length}):\n${msg}`);
+});
+
+test("no shipped file says the memory index is auto-loaded or that the payload stays small", () => {
+  // Session state reaches a session through the startup hook where a harness
+  // runs it, and through the rules' read-the-index step everywhere else; no
+  // harness loads conduct's memory/MEMORY.md on its own.
+  const shipped = (f: string): boolean =>
+    (f.startsWith("payload/") ||
+      f.startsWith("scaffold/") ||
+      f.startsWith(".rulesync/") ||
+      f === "README.md" ||
+      f.startsWith("docs/")) &&
+    !f.startsWith("docs/plans/");
+  const hits: string[] = [];
+  for (const f of listFiles().filter(shipped)) {
+    const text = readText(f);
+    if (text === null) continue;
+    text.split(/\r?\n/).forEach((ln, i) => {
+      if (/auto-loaded/i.test(ln) || /stays small/.test(ln)) hits.push(`${f}:${i + 1}`);
+    });
+  }
+  assert.deepEqual(hits, []);
 });

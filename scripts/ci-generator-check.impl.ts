@@ -4,14 +4,18 @@
 // each: it did NOT fall back, the gate passed, AGENTS.md exists under
 // Antigravity's 24,000-byte rule-file cap, and the harness got exactly the
 // files it should (MCP configs only for accepted servers; Gemini's GEMINI.md
-// import stub). Exit 1 on any failure so CI goes red.
+// import stub), and memory/MEMORY.md is the state index (the seed token, no
+// rule links). The claude hook case also runs the installed startup hook on a
+// filled CONTINUE HERE and wants JSON that carries it. Exit 1 on any failure so
+// CI goes red.
 //
 // --no-mcp-handshake turns the gate's MCP handshake off (verifyMcp: false).
 // Local runs MUST pass it: a handshake starts the wired server, and context7
 // starts through npx, which downloads it. CI omits the flag and keeps exactly
 // one live handshake (claude with context7 accepted).
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,6 +54,44 @@ export interface CheckOpts {
 function mcpServerNames(path: string): string[] {
   const parsed = JSON.parse(readFileSync(path, "utf8")) as { mcpServers?: Record<string, unknown> };
   return Object.keys(parsed.mcpServers ?? {}).sort();
+}
+
+// The bash the hook runs under. On Windows, Git's bash at the paths
+// run-hook.cmd tries first, never a bare `bash` (that can be WSL's); elsewhere
+// the system bash (bash 3.2 on macOS). Undefined when Windows has neither.
+function hookBash(): string | undefined {
+  if (process.platform !== "win32") return "bash";
+  return ["C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files (x86)\\Git\\bin\\bash.exe"].find((p) =>
+    existsSync(p),
+  );
+}
+
+// Fill CONTINUE HERE, run the installed startup hook as Claude Code does (with
+// CLAUDE_PROJECT_DIR), and check it prints JSON that carries the section.
+function checkHookPrints(dest: string, index: string, label: string): string[] {
+  const bash = hookBash();
+  if (!bash) {
+    console.log(`SKIP: ${label}: no Git bash at the paths run-hook.cmd tries; the hook output is not checked.`);
+    return [];
+  }
+  const nonce = "ci-continue-here-nonce: the startup hook carries this line";
+  const lines = readFileSync(index, "utf8").split("\n");
+  writeFileSync(index, lines.map((l) => (l.includes("{{CONTINUE_HERE}}") ? nonce : l)).join("\n"), "utf8");
+  const run = spawnSync(bash, [join(dest, ".conduct-platform", "hooks", "session-start")], {
+    env: { ...process.env, CLAUDE_PROJECT_DIR: dest },
+    input: "",
+    encoding: "utf8",
+  });
+  const out = (run.stdout ?? "").trim();
+  if (out === "") return [`${label}: the startup hook printed nothing for a filled CONTINUE HERE`];
+  try {
+    const ctx = (JSON.parse(out) as { hookSpecificOutput?: { additionalContext?: string } }).hookSpecificOutput
+      ?.additionalContext;
+    if (!ctx || !ctx.includes(nonce)) return [`${label}: the startup hook's JSON does not carry CONTINUE HERE: ${out}`];
+  } catch {
+    return [`${label}: the startup hook printed output that is not JSON: ${out}`];
+  }
+  return [];
 }
 
 // One harness, one temp destination. Returns failure lines; empty means pass.
@@ -128,6 +170,17 @@ export function checkHarness(harness: string, opts: CheckOpts): string[] {
       if (existsSync(geminiSettings)) fail.push(`${label}: .gemini/settings.json exists`);
     }
 
+    // The memory index holds state only: the seed token, and no rule links
+    // (the rule index lives once, in the always-loaded rules).
+    const index = join(dest, "memory", "MEMORY.md");
+    if (!existsSync(index)) fail.push(`${label}: memory/MEMORY.md is missing`);
+    else {
+      const text = readFileSync(index, "utf8");
+      if (!text.includes("{{CONTINUE_HERE}}")) fail.push(`${label}: memory/MEMORY.md has no {{CONTINUE_HERE}} seed`);
+      if (/\]\((feedback|user)_/.test(text)) fail.push(`${label}: memory/MEMORY.md still lists the rule links`);
+      if (harness === "claude" && opts.hook) fail.push(...checkHookPrints(dest, index, label));
+    }
+
     if (fail.length === 0) {
       const size = existsSync(agents) ? statSync(agents).size : 0;
       console.log(`OK: ${label}: real rulesync emitted through the orchestrator, the gate passed, AGENTS.md ${size} bytes.`);
@@ -142,6 +195,7 @@ const noHandshake = process.argv.includes("--no-mcp-handshake");
 const cases: Array<[string, Omit<CheckOpts, "noHandshake">]> = [
   ["claude", { accepted: [] }],
   ["claude", { accepted: ["context7"] }],
+  ["claude", { accepted: [], hook: true }],
   ["codex", { accepted: [] }],
   ["gemini", { accepted: [] }],
   ["antigravity", { accepted: [] }],

@@ -67,7 +67,7 @@ Run the full sweep, in order. This is the close-out protocol; the `close-out` co
 Never promise to save and then not save. "Save this" or "close out" is a direct order to run this sweep now.
 
 ### The layers
-Memory is layered: the auto-loaded index (`MEMORY.md`) carries live state; the knowledge base (wiki) carries compounding knowledge; the searchable store (recall, transcripts) carries everything else. Keep the index lean: a memory entry becomes a one-line pointer once a deeper page holds the detail.
+Memory is layered: the index (`MEMORY.md`) carries live state; the knowledge base (wiki) carries compounding knowledge; the searchable store (recall, transcripts) carries everything else. Keep the index lean: a memory entry becomes a one-line pointer once a deeper page holds the detail.
 
 ---
 

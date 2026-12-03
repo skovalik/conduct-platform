@@ -1,9 +1,10 @@
 // conduct-platform, authored by Stefan Kovalik <stefan@aurochs.agency>. https://github.com/skovalik/conduct-platform. MIT License (see LICENSE).
 // Hook degradation (plan section 5). Generators do not universally emit hooks, so
-// conduct-platform hand-emits a SessionStart reminder where the harness has hooks
+// conduct-platform hand-emits a SessionStart hook where the harness has hooks
 // (Claude Code, Codex, Gemini) and degrades to an AGENTS.md banner everywhere
-// else. The reminder fires only when installed-but-uninitialized (mirroring
-// conduct's self-silencing hook); that gating lives in the emitted script. The
+// else. The hook prints the CONTINUE HERE section of memory/MEMORY.md at each
+// start, and is silent while that section is blank or still the seed; the
+// logic lives in the emitted script (payload/hooks/session-start). The
 // orchestrator installs the launcher and passes its command in here.
 //
 // Honesty: only the Claude Code shape is runtime-verifiable on this machine. The
@@ -12,9 +13,6 @@
 // are marked accordingly in the confidence stamp.
 
 export const HOOK_CAPABLE_HARNESSES = new Set(["claude", "codex", "gemini"]);
-
-export const REMINDER =
-  "conduct-platform is installed but not initialized here. Run the setup command to finish.";
 
 // The banner for harnesses with no startup hook: prepended to AGENTS.md. It must
 // not contain a literal double-brace token, or tokenize-last would rewrite it and
@@ -42,8 +40,8 @@ export interface HookEmit {
 // carrying a runtime-verified stamp that had only verified the file write.
 // runtime-verified 2026-08-08: a SessionStart hook at THIS path and shape
 // (matcher + command) fired in a real claude -p session on the home machine
-// (marker-file proof). The launcher itself self-silences on an initialized
-// install by design, so the proof used a marker command at the same path.
+// (marker-file proof). The proof used a marker command at the same path; what
+// the launcher's script prints is checked in session-start-hook.test.ts.
 function claudeHook(command: string): HookEmit {
   return {
     harness: "claude",

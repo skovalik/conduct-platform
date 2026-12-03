@@ -89,15 +89,12 @@ export function corpusArtifacts(corpusDir: string, destMemoryDir: string): Paylo
   return arts;
 }
 
-// Lay the name-free scaffold exemplars (an example session and wiki page) under
-// the install's memory/ directory. The scaffold's own MEMORY.md is skipped: the
-// corpus MEMORY.md is the authoritative index. Recurses, so sessions/ and wiki/
-// land at the same relative paths under memory/.
-export function scaffoldArtifacts(
-  scaffoldDir: string,
-  destMemoryDir: string,
-  skip: string[] = ["MEMORY.md"],
-): PayloadArtifact[] {
+// Lay the name-free scaffold under the install's memory/ directory: the state
+// index (MEMORY.md, CONTINUE HERE and links, no rules) and an example session
+// and wiki page. The index is a seed: written once, the user's once edited
+// (the rule index lives in the always-loaded rules). Recurses, so sessions/
+// and wiki/ land at the same relative paths under memory/.
+export function scaffoldArtifacts(scaffoldDir: string, destMemoryDir: string): PayloadArtifact[] {
   const arts: PayloadArtifact[] = [];
   if (!existsSync(scaffoldDir)) return arts;
   const walkMd = (dir: string, rel: string): void => {
@@ -106,8 +103,14 @@ export function scaffoldArtifacts(
       const r = rel ? rel + "/" + e : e;
       if (statSync(abs).isDirectory()) {
         walkMd(abs, r);
-      } else if (e.toLowerCase().endsWith(".md") && !(rel === "" && skip.includes(e))) {
-        arts.push({ path: join(destMemoryDir, r), format: "markdown", markdownRegion: readFileSync(abs, "utf8") });
+      } else if (e.toLowerCase().endsWith(".md")) {
+        const art: PayloadArtifact = {
+          path: join(destMemoryDir, r),
+          format: "markdown",
+          markdownRegion: readFileSync(abs, "utf8"),
+        };
+        if (rel === "" && e === "MEMORY.md") art.seed = true;
+        arts.push(art);
       }
     }
   };

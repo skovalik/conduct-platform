@@ -1,32 +1,123 @@
 #!/usr/bin/env bash
-# conduct-platform SessionStart hook. Emits a one-line reminder IFF the rules are
-# installed here but not yet personalized (an unfilled {{token}} remains in a
-# rules file). Silent in every other case. Fail-open: any error exits 0 and
-# injects nothing, so it never blocks a session. No in-band marker is read; the
-# unfilled-token signal works the same across harnesses.
+# conduct-platform SessionStart hook. Prints the CONTINUE HERE section of the
+# project's memory/MEMORY.md, so a session starts (and, where the harness
+# re-fires the hook, resumes after a compaction) with the saved state in view.
+# Silent when the index is missing, its section is blank, or it still holds
+# only the seed token. Fail-open: any error exits 0 and prints nothing, so it
+# never blocks a session. It reads no rules file.
 #
-# Honesty: the JSON output below is Claude Code's hookSpecificOutput shape, the
-# one runtime-verifiable here. Codex and Gemini have SessionStart hooks too, but
-# their context-injection output differs and is docs-level until the first user
-# runs them (plan section 5).
+# Output is one JSON object with hookSpecificOutput.additionalContext: Gemini
+# CLI needs JSON (its plain stdout is not context), and Claude Code and Codex
+# accept it (Codex marks output that looks like JSON but does not parse as a
+# failed hook, so the escaping below matters). The body is capped at 2,000
+# bytes on a line boundary, under every harness's limit.
+#
+# Portable to bash 3.2 and BSD awk (macOS): one awk pass reads the file, with no
+# early-closing reader in a pipeline (under pipefail and the ERR trap that would
+# end the hook silently on a large file).
 
 set -uo pipefail
 trap 'exit 0' ERR
 
+# The project: Claude Code and Gemini CLI set CLAUDE_PROJECT_DIR; Codex sets no
+# variable and passes the session's cwd as JSON on stdin (on Windows with its
+# backslashes doubled, as JSON escapes them).
 PROJECT_DIR="${CLAUDE_PROJECT_DIR:-}"
 if [ -z "$PROJECT_DIR" ]; then
   STDIN_JSON="$(cat 2>/dev/null || true)"
-  PROJECT_DIR="$(printf '%s' "$STDIN_JSON" | sed -n 's/.*"cwd"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+  PROJECT_DIR="$(printf '%s' "$STDIN_JSON" | LC_ALL=C awk '
+    { all = all $0 "\n" }
+    END {
+      if (!match(all, /"cwd"[ \t\r\n]*:[ \t\r\n]*"/)) exit 0
+      rest = substr(all, RSTART + RLENGTH)
+      out = ""
+      for (i = 1; i <= length(rest); i++) {
+        c = substr(rest, i, 1)
+        if (c == "\"") break
+        if (c == "\\") { i++; c = substr(rest, i, 1) }
+        out = out c
+      }
+      print out
+    }')"
 fi
 [ -n "$PROJECT_DIR" ] || exit 0
-[ -d "$PROJECT_DIR" ] || exit 0
+INDEX="$PROJECT_DIR/memory/MEMORY.md"
+[ -f "$INDEX" ] || exit 0
 
-for f in "$PROJECT_DIR/CLAUDE.md" "$PROJECT_DIR/AGENTS.md" "$PROJECT_DIR/GEMINI.md"; do
-  [ -f "$f" ] || continue
-  if grep -q '{{' "$f" 2>/dev/null; then
-    MSG="conduct-platform rules are installed but not personalized (unfilled {{tokens}} remain). Run the setup command to finish."
-    printf '{\n  "hookSpecificOutput": {\n    "hookEventName": "SessionStart",\n    "additionalContext": "%s"\n  }\n}\n' "$MSG"
-    exit 0
-  fi
-done
+LC_ALL=C awk '
+  BEGIN {
+    cap = 2000
+    header = "CONTINUE HERE, from memory/MEMORY.md as last saved. Check it against the files before acting on it."
+    cutnote = "(cut at 2,000 bytes; the rest is in memory/MEMORY.md)"
+    state = 0
+    n = 0
+  }
+  { sub(/\r$/, "") }
+  # The section starts at the first "## CONTINUE HERE" followed by the end of
+  # the line or a character that is not a letter or digit.
+  state == 0 {
+    if (substr($0, 1, 16) == "## CONTINUE HERE") {
+      rest = substr($0, 17)
+      if (rest == "" || rest !~ /^[A-Za-z0-9]/) state = 1
+    }
+    next
+  }
+  # It ends at the next "# " or "## " heading.
+  /^# / || /^## / { exit }
+  # A line still holding the seed token is dropped; a real entry below it stays.
+  index($0, "{{CONTINUE_HERE}}") > 0 { next }
+  { lines[++n] = $0 }
+
+  # JSON string escaping: backslash, quote, tab; other control characters go.
+  # Bytes that are not valid UTF-8 pass through unchanged.
+  function esc(s,    i, c, o) {
+    o = ""
+    for (i = 1; i <= length(s); i++) {
+      c = substr(s, i, 1)
+      if (c == "\\") o = o "\\\\"
+      else if (c == "\"") o = o "\\\""
+      else if (c == "\t") o = o "\\t"
+      else if (c < " " || c == "\177") continue
+      else o = o c
+    }
+    return o
+  }
+  # Is this byte a UTF-8 continuation byte (10xxxxxx)?
+  function cont(c) { return c >= "\200" && c <= "\277" }
+
+  END {
+    s = 1; e = n
+    while (s <= e && lines[s] ~ /^[ \t]*$/) s++
+    while (e >= s && lines[e] ~ /^[ \t]*$/) e--
+    if (s > e) exit 0
+
+    k = 0; used = 0; cut = 0
+    for (i = s; i <= e; i++) {
+      l = lines[i]
+      add = length(l) + (k > 0 ? 1 : 0)
+      if (used + add <= cap) { out[++k] = l; used += add; continue }
+      cut = 1
+      if (k == 0) {
+        # A first line over the cap: cut at its last ASCII space before the
+        # cap, else at the cap backed off to the start of a UTF-8 character.
+        p = substr(l, 1, cap)
+        j = length(p)
+        while (j > 1 && substr(p, j, 1) != " ") j--
+        if (j > 1) p = substr(p, 1, j - 1)
+        else {
+          j = cap + 1
+          while (j > 1 && cont(substr(l, j, 1))) j--
+          p = substr(l, 1, j - 1)
+        }
+        out[++k] = p
+      }
+      break
+    }
+    if (cut) out[++k] = cutnote
+
+    ctx = esc(header)
+    for (i = 1; i <= k; i++) ctx = ctx "\\n" esc(out[i])
+    printf "{\n  \"hookSpecificOutput\": {\n    \"hookEventName\": \"SessionStart\",\n    \"additionalContext\": \"%s\"\n  }\n}\n", ctx
+  }
+' "$INDEX"
 exit 0

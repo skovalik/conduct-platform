@@ -190,3 +190,12 @@ test("manifest mcp specs match the canonical mcp.json for names present in both"
     assert.deepEqual(e.mcp.args, core.args ?? [], `${e.name}: args drift between manifest and canonical (accepted-tools wiring writes AFTER core, so the drifted pair resolves last-wins silently)`);
   }
 });
+
+test("scaffoldArtifacts lays the scaffold MEMORY.md as a seed", () => {
+  const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const dest = join(repo, "_not-written", "memory"); // paths only; nothing is written
+  const arts = installer.scaffoldArtifacts(join(repo, "scaffold"), dest);
+  assert.equal(arts.length, 3, JSON.stringify(arts.map((a) => a.path)));
+  const seeds = arts.filter((a) => (a as { seed?: boolean }).seed === true).map((a) => a.path);
+  assert.deepEqual(seeds, [join(dest, "MEMORY.md")], "only the index is a seed");
+});

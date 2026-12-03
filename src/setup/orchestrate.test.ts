@@ -59,7 +59,7 @@ test("runSetup composes the pipeline, substitutes tokens, lays corpus+scaffold, 
   assert.ok(report.op?.record?.commitPoint, "install committed");
   assert.equal(report.usedFallback, true, "used the owned fallback");
   assert.ok(existsSync(join(dest, "AGENTS.md")), "rules floor written to destination");
-  assert.ok(existsSync(join(dest, "memory", "MEMORY.md")), "corpus index laid");
+  assert.ok(existsSync(join(dest, "memory", "MEMORY.md")), "state index laid");
   assert.ok(existsSync(join(dest, "memory", "feedback_plan-before-code.md")), "corpus rule laid");
   assert.ok(existsSync(join(dest, "memory", "sessions")), "scaffold sessions laid");
 
@@ -1267,7 +1267,26 @@ const INDEX_EDITS: Array<[string, (s: string) => string]> = [
     "inside the region",
     (s) => s.replace("{{CONTINUE_HERE}}", "export PATH=${HOME}/bin\n- [Old log](sessions/2020-01-01-deleted.md): gone"),
   ],
+  // At c5a7e01 this failed the update's gate and rolled the install back.
+  ["appended", (s) => s + "\nexport PATH=${HOME}/bin\n- [Old log](sessions/2020-01-01-deleted.md): gone\n"],
 ];
+
+test("the installed index is state-only, and the rule index loads once", () => {
+  const dest = destDir();
+  const report = runSetup({
+    root: dest, scope: "project", harness: "claude", tokenMap: TOKENS, tiers: ["core"], acceptedTools: [],
+    committedAt: "2026-06-16", packageRoot: REPO, statePath: join(dest, "_state.json"), emitRunner: FAIL_RUNNER,
+  });
+  assert.ok(report.verify?.allPass, "gate: " + JSON.stringify(report.verify?.checks));
+  const mem = readFileSync(join(dest, "memory", "MEMORY.md"), "utf8");
+  assert.ok(mem.includes("{{CONTINUE_HERE}}"), "the seed token");
+  assert.ok(mem.includes("Example"), "the example links");
+  assert.ok(!/\]\((feedback|user)_/.test(mem), "no rule links in the index");
+  assert.ok(!/auto-loaded/i.test(mem), "no auto-loaded claim");
+  const rules = readFileSync(join(dest, "AGENTS.md"), "utf8");
+  assert.ok(rules.includes("(index)"), "the rules hold the rule index");
+  rmSync(dest, { recursive: true, force: true });
+});
 
 for (const [label, edit] of INDEX_EDITS) test(`an edited memory index (${label}) holding a \${...} line and a dead link neither fails an update nor rolls it back, and doctor passes`, () => {
   const dest = destDir();

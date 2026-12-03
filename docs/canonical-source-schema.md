@@ -75,8 +75,8 @@ Plus a thin conduct-platform source for what the generator does not model (kept
 OUTSIDE `.rulesync/` so it is never fed to the generator):
 
 ```
-payload/memory/   the on-demand rule corpus (consumed from conduct) plus MEMORY.md
-scaffold/         name-free exemplars: an example session, wiki page, and MEMORY index
+payload/memory/   the on-demand rule corpus (consumed from conduct); no MEMORY.md
+scaffold/         the state index MEMORY.md (seeded once), plus name-free exemplars: an example session and wiki page
 src/              the owned engine: lifecycle, emit, manifest, install, onboarding, platforms
 ```
 
@@ -157,14 +157,15 @@ This test must exist and pass before any emitter is marked done.
 ## Hooks (hand-emitted, not via the generator)
 
 The plan (section 5) treats hooks as the degradation exception, and that is what
-shipped: the orchestrator hand-emits the SessionStart reminder rather than relying
+shipped: the orchestrator hand-emits the SessionStart hook rather than relying
 on rulesync's hooks feature. A hook-capable harness (Claude, Codex, Gemini) gets a
 native hook config whose command is the installed launcher (`run-hook.cmd` +
 `session-start`, copied to a conduct-owned dir and referenced by absolute path),
 merged into the harness hook config so it never clobbers a file that also holds
-other settings. Every other harness gets the AGENTS.md banner. The launcher's
-reminder logic is runtime-verified (it fires only when a rules file still has an
-unfilled token); the actual per-harness SessionStart firing past Claude is
-docs-level until the first user runs it. One exception: the Codex entry in
-`.codex/hooks.json` is written flat, while Codex reads each entry as a matcher
-group with a nested `hooks` list, so Codex never runs it. A fix is planned.
+other settings. Every other harness gets the AGENTS.md banner. The hook prints
+the CONTINUE HERE section of `memory/MEMORY.md`, capped at 2,000 bytes, and is
+silent while that section is blank or still the seed. On Claude Code that is
+runtime-verified at startup and after a compaction; the SessionStart firing on
+Codex (a matcher group with a nested `hooks` list, run only once the project and
+the hook are trusted) and on Gemini CLI comes from their source and stays
+docs-level until the first user runs it.
