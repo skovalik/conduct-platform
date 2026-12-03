@@ -29,7 +29,7 @@ import { tmpdir } from "node:os";
 import { join, relative, dirname } from "node:path";
 import { emitReal } from "../emit/emit-real.ts";
 import { emitHook, sessionStartCommand, AGENTS_BANNER } from "../emit/hooks.ts";
-import { GEMINI_MD_PATH, importsAgentsMd } from "../emit/emitters/gemini.ts";
+import { GEMINI_IMPORT_STUB, GEMINI_MD_PATH, importsAgentsMd } from "../emit/emitters/gemini.ts";
 import { formatFor, substituteEmitted } from "../emit/generate.ts";
 import { readCanonical } from "../emit/emitters/canonical.ts";
 import {
@@ -162,6 +162,7 @@ function renderDisclosureSheet(
   wiredServers: string[],
   blockedServers: string[],
   harness: string,
+  leftInPlace: string[] = [],
 ): string {
   const out: string[] = [
     "# Enterprise conduct: disclosure sheet",
@@ -188,6 +189,11 @@ function renderDisclosureSheet(
     "",
     `- The harness (${harness}) sends prompts and file context to its AI vendor under the account's terms; the verified tier above is the governing contract. conduct-platform itself has NO telemetry and sends nothing anywhere.`,
     `- MCP servers wired for this install (each an independent local process): ${wiredServers.length ? wiredServers.join(", ") : "none"}.`,
+    ...(leftInPlace.length
+      ? [
+          `- Also in the harness's MCP config, left in place by an earlier install and not in the user's accepted set (the install check does not start them; uninstall removes the ones conduct wrote): ${leftInPlace.join(", ")}.`,
+        ]
+      : []),
     blockedServers.length
       ? `- Excluded pending org approval (third-party, not on the cleared list): ${blockedServers.join(", ")}.`
       : "- Nothing was excluded: no third-party servers were requested.",
@@ -399,6 +405,37 @@ export function runSetup(input: SetupInput): SetupReport {
       "utf8",
     );
 
+    // 2a. enterprise removal (Decision 6): every MCP server key the prior
+    // record owned whose server is blocked NOW (by the gated set, or by the
+    // current cleared list) is listed for removal. The lifecycle removes it if
+    // its value is unchanged. Paths are copied from the record, never rebuilt
+    // (record paths use backslashes on Windows).
+    let removeOwned: Payload["removeOwned"];
+    if (profile === "enterprise" && priorRec) {
+      const blockedNow = new Set([...eff.blocked, ...doctorBlockedServers(dest)]);
+      for (const a of priorRec.artifacts) {
+        if (a.format !== "json" && a.format !== "toml") continue;
+        const keys = (a.region.keyPaths ?? []).filter((k) => {
+          const name = mcpServerName(k);
+          return name !== undefined && blockedNow.has(name);
+        });
+        if (keys.length > 0) (removeOwned ??= []).push({ path: a.path, keyPaths: keys });
+      }
+    }
+    // Servers an earlier install wired that stay in the destination config:
+    // not in the accepted set, not listed for removal, still on disk. They are
+    // not started and (on Claude) not pinned, but the disclosure sheet names
+    // them, because they are still in the harness's MCP config.
+    const removing = new Set((removeOwned ?? []).flatMap((ro) => ro.keyPaths.map((k) => ro.path + "\u0000" + k)));
+    const leftInPlace = new Set<string>();
+    for (const a of priorRec?.artifacts ?? []) {
+      for (const k of a.region.keyPaths ?? []) {
+        const name = mcpServerName(k);
+        if (name === undefined || name in eff.servers || removing.has(a.path + "\u0000" + k)) continue;
+        if (configHasKey(a.path, a.format, k)) leftInPlace.add(name);
+      }
+    }
+
     // 3. emit into staging (generator, else the owned fallback)
     const emit = emitReal(staging, input.harness, { runner: input.emitRunner });
     notes.push(...emit.notes);
@@ -419,10 +456,22 @@ export function runSetup(input: SetupInput): SetupReport {
     if (input.harness === "gemini") {
       const destGemini = join(dest, GEMINI_MD_PATH);
       const recorded = priorRec?.artifacts.some((a) => a.path === destGemini) ?? false;
-      if (!recorded && existsSync(destGemini) && importsAgentsMd(readFileSync(destGemini, "utf8"))) {
+      if (!recorded && existsSync(destGemini)) {
+        const text = readFileSync(destGemini, "utf8");
         const stagedGemini = join(staging, GEMINI_MD_PATH);
-        emit.files = emit.files.filter((f) => f !== stagedGemini);
-        notes.push("gemini: your GEMINI.md already imports AGENTS.md; nothing added");
+        if (importsAgentsMd(text)) {
+          emit.files = emit.files.filter((f) => f !== stagedGemini);
+          notes.push("gemini: your GEMINI.md already imports AGENTS.md; nothing added");
+        } else if (text.includes(GEMINI_IMPORT_STUB.trimEnd())) {
+          // The stub's text is already in the file but is not an import (inside
+          // code, or touching other text). Merging would report "unchanged" and
+          // record the user's text as ours, so uninstall would cut it out of
+          // their file. Add nothing and say how to load the rules.
+          emit.files = emit.files.filter((f) => f !== stagedGemini);
+          notes.push(
+            "gemini: your GEMINI.md contains the text @./AGENTS.md but does not import it; nothing added, so Gemini CLI does not load the rules: add a line holding only @./AGENTS.md to your GEMINI.md",
+          );
+        }
       }
     }
 
@@ -565,7 +614,7 @@ export function runSetup(input: SetupInput): SetupReport {
       mkdirSync(stagedMemory, { recursive: true });
       writeFileSync(
         join(stagedMemory, "enterprise_disclosure-sheet.md"),
-        renderDisclosureSheet(offers, Object.keys(eff.servers), eff.blocked, input.harness),
+        renderDisclosureSheet(offers, Object.keys(eff.servers), eff.blocked, input.harness, [...leftInPlace]),
         "utf8",
       );
       notes.push("enterprise: disclosure sheet generated (memory/enterprise_disclosure-sheet.md).");
@@ -586,24 +635,6 @@ export function runSetup(input: SetupInput): SetupReport {
     }
     artifacts.push(...corpusArtifacts(stagedMemory, join(dest, "memory")));
     artifacts.push(...scaffoldArtifacts(stagedScaffold, join(dest, "memory")));
-
-    // 7a. enterprise removal (Decision 6): every MCP server key the prior
-    // record owned whose server is blocked NOW (by the gated set, or by the
-    // current cleared list) is listed for removal. The lifecycle removes it if
-    // its value is unchanged. Paths are copied from the record, never rebuilt
-    // (record paths use backslashes on Windows).
-    let removeOwned: Payload["removeOwned"];
-    if (profile === "enterprise" && priorRec) {
-      const blockedNow = new Set([...eff.blocked, ...doctorBlockedServers(dest)]);
-      for (const a of priorRec.artifacts) {
-        if (a.format !== "json" && a.format !== "toml") continue;
-        const keys = (a.region.keyPaths ?? []).filter((k) => {
-          const name = mcpServerName(k);
-          return name !== undefined && blockedNow.has(name);
-        });
-        if (keys.length > 0) (removeOwned ??= []).push({ path: a.path, keyPaths: keys });
-      }
-    }
 
     // 7. merge into the destination (never clobbering the user's own content)
     const payload: Payload = {
@@ -634,13 +665,10 @@ export function runSetup(input: SetupInput): SetupReport {
     // Name every MCP server an earlier install wired that is not in the
     // accepted set now (and that the removal above did not handle): the
     // check never starts it, and the user decides what happens to it.
-    const listedForRemoval = new Set(
-      (removeOwned ?? []).flatMap((ro) => ro.keyPaths.map((k) => ro.path + "\u0000" + k)),
-    );
     for (const a of priorRec?.artifacts ?? []) {
       for (const k of a.region.keyPaths ?? []) {
         const name = mcpServerName(k);
-        if (name === undefined || name in eff.servers || listedForRemoval.has(a.path + "\u0000" + k)) continue;
+        if (name === undefined || name in eff.servers || removing.has(a.path + "\u0000" + k)) continue;
         const stillOwned = op.record?.artifacts.find((x) => x.path === a.path)?.region.keyPaths?.includes(k);
         if (stillOwned) {
           notes.push(

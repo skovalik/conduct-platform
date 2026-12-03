@@ -1189,3 +1189,46 @@ test("an update over conduct's own gemini install keeps the stub owned and adds 
   assert.ok(!existsSync(gem), "uninstall removes the file conduct created");
   rmSync(dest, { recursive: true, force: true });
 });
+
+// --- final review fixes ---
+
+test("gemini install over a GEMINI.md that mentions the import text without importing adds nothing; uninstall leaves it intact", () => {
+  const bodies = [
+    "# Mine\n\nTo load rules add `@./AGENTS.md` here.\n",
+    "# Mine\n\n```\n@./AGENTS.md\n```\n",
+    "# Mine\n\nsee docs/@./AGENTS.md.bak\n",
+  ];
+  for (const mine of bodies) {
+    const dest = destDir();
+    const gem = join(dest, "GEMINI.md");
+    writeFileSync(gem, mine, "utf8");
+    const r = runSetup({ ...geminiBase(dest), acceptedTools: [] });
+    assert.ok(r.verify?.allPass, "green: " + JSON.stringify(r.verify?.checks));
+    assert.equal(readFileSync(gem, "utf8"), mine, "byte-identical after install: " + JSON.stringify(mine));
+    assert.ok(
+      r.notes.some((n) => /^gemini: your GEMINI\.md contains the text @\.\/AGENTS\.md but does not import it/.test(n)),
+      "the user is told to add the import: " + JSON.stringify(r.notes),
+    );
+    runVerb("uninstall", geminiBase(dest));
+    assert.equal(readFileSync(gem, "utf8"), mine, "byte-identical after uninstall: " + JSON.stringify(mine));
+    rmSync(dest, { recursive: true, force: true });
+  }
+});
+
+test("enterprise: the disclosure sheet names a server an earlier install left wired", () => {
+  const dest = destDir();
+  const base = {
+    root: dest, scope: "project" as const, harness: "codex", tokenMap: ENTERPRISE_TOKENS,
+    tiers: ["core" as const], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath: join(dest, "_state.json"), emitRunner: FAIL_RUNNER, verifyMcp: false,
+    profile: "enterprise" as const,
+  };
+  runSetup({ ...base, acceptedTools: ["recall"] });
+  const u = runVerb("update", { ...base, acceptedTools: [] });
+  assert.deepEqual(u.errors, []);
+  assert.ok(readFileSync(join(dest, ".codex", "config.toml"), "utf8").includes("recall"), "recall is still wired");
+  const sheet = readFileSync(join(dest, "memory", "enterprise_disclosure-sheet.md"), "utf8");
+  const line = sheet.split("\n").find((l) => l.includes("left in place by an earlier install")) ?? "";
+  assert.ok(line.includes("recall"), "the sheet names the server still wired: " + JSON.stringify(sheet.split("\n").filter((l) => /MCP|wired/.test(l))));
+  rmSync(dest, { recursive: true, force: true });
+});
