@@ -1258,3 +1258,39 @@ test("a user's own AGENTS.md comes back byte-identical after install, update and
   assert.equal(readFileSync(join(dest, "AGENTS.md"), "utf8"), seed);
   rmSync(dest, { recursive: true, force: true });
 });
+
+// How a user edits the index. Inside the region, the region is no longer found;
+// appended, the region is intact and only the whole-file hash tells.
+const INDEX_EDITS: Array<[string, (s: string) => string]> = [
+  [
+    "inside the region",
+    (s) => s.replace("{{CONTINUE_HERE}}", "export PATH=${HOME}/bin\n- [Old log](sessions/2020-01-01-deleted.md): gone"),
+  ],
+];
+
+for (const [label, edit] of INDEX_EDITS) test(`an edited memory index (${label}) holding a \${...} line and a dead link neither fails an update nor rolls it back, and doctor passes`, () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS, tiers: ["core" as const],
+    acceptedTools: [], committedAt: "2026-06-16", packageRoot: REPO, statePath, emitRunner: FAIL_RUNNER,
+    verifyMcp: false,
+  };
+  const r = runSetup(base);
+  assert.ok(r.verify?.allPass, "install green: " + JSON.stringify(r.verify?.checks));
+  const idx = join(dest, "memory", "MEMORY.md");
+  const edited = edit(readFileSync(idx, "utf8"));
+  assert.notEqual(edited, readFileSync(idx, "utf8"), "the edit applies");
+  writeFileSync(idx, edited, "utf8");
+
+  const u = runVerb("update", base);
+  assert.deepEqual(u.errors, []);
+  assert.ok(u.verify?.allPass, "update gate: " + JSON.stringify(u.verify?.checks));
+  assert.ok(!u.notes.some((n) => /rolled back/.test(n)), "no rollback: " + JSON.stringify(u.notes));
+  assert.ok(existsSync(join(dest, "AGENTS.md")), "the install stands");
+  assert.equal(readFileSync(idx, "utf8"), edited, "the user's index is untouched");
+
+  const doc = runVerb("doctor", base);
+  assert.ok(doc.verify?.allPass, "doctor: " + JSON.stringify(doc.verify?.checks));
+  rmSync(dest, { recursive: true, force: true });
+});

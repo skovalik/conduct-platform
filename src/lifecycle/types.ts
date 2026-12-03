@@ -49,6 +49,10 @@ export interface Artifact {
   // place). Resume, doctor, uninstall, and the exit-code module read this.
   // Cleared only by a later verb of the SAME direction succeeding on the path.
   standingConflict?: "install" | "uninstall";
+  // markdown: a file conduct seeds once (the memory index). Written when absent,
+  // replaced only while unedited, and never rewritten or reported as a conflict
+  // once the user edits it. Absent on records from older installs.
+  seed?: boolean;
 }
 
 // The install profile. Enterprise adds the compliance layer (boundary rules,

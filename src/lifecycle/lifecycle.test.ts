@@ -12,6 +12,8 @@ import {
   existsSync,
   rmSync,
   mkdirSync,
+  statSync,
+  utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1122,5 +1124,240 @@ test("guard: a server conduct wired is still repaired on update", () => {
   assert.deepEqual(readState(statePath).state.installs[0]!.artifacts[0]!.region.keyPaths, ["mcpServers.recall"]);
   uninstall(dir, "claude", {}, statePath);
   assert.ok(!existsSync(p), "uninstall deletes the file it created");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------- Task 1: the seeded memory index, and no write when nothing changed ----------
+
+const SEED = "# Memory Index\n\nKeep entries short.\n\n## CONTINUE HERE\n`{{CONTINUE_HERE}}`\n\n## Sessions\n";
+const SEED2 = "# Memory Index\n\nKeep entries to one line.\n\n## CONTINUE HERE\n`{{CONTINUE_HERE}}`\n\n## Sessions\n";
+
+// The seed flag is set through a plain object, so the red run fails on its
+// assertions rather than on a type the lifecycle does not have yet.
+function seedPayload(dir: string, text: string = SEED, harness = "claude", seed = true): Payload {
+  const art: Record<string, unknown> = {
+    path: join(dir, "memory", "MEMORY.md"),
+    format: "markdown",
+    markdownRegion: text,
+  };
+  if (seed) art["seed"] = true;
+  return {
+    harness,
+    scope: "project",
+    root: dir,
+    formatVersion: "0.0.0",
+    tokenMap: {},
+    artifacts: [art as unknown as Payload["artifacts"][number]],
+  };
+}
+
+function seedEntry(statePath: string, dir: string, harness = "claude") {
+  const inst = readState(statePath).state.installs.find((i) => i.harness === harness);
+  return inst?.artifacts.find((a) => a.path === join(dir, "memory", "MEMORY.md")) as
+    | (ReturnType<typeof entryFor> & { seed?: boolean })
+    | undefined;
+}
+
+function editIndex(dir: string): string {
+  const p = join(dir, "memory", "MEMORY.md");
+  const edited = readFileSync(p, "utf8").replace("`{{CONTINUE_HERE}}`", "Working on the seed fix.");
+  writeFileSync(p, edited, "utf8");
+  return edited;
+}
+
+test("seed: an absent file is written and recorded as a seed with an empty separator", () => {
+  const { dir, statePath } = tmp();
+  const r = install(seedPayload(dir), DATE, statePath);
+  assert.deepEqual(r.conflicts, []);
+  assert.equal(readFileSync(join(dir, "memory", "MEMORY.md"), "utf8"), SEED.trimEnd() + "\n");
+  const e = seedEntry(statePath, dir)!;
+  assert.equal(e.seed, true, "recorded as a seed");
+  assert.equal(e.created, true);
+  assert.equal(e.region.separator, "");
+  assert.ok(r.notes.some((n) => n.includes(`seeded ${join(dir, "memory", "MEMORY.md")}`)), JSON.stringify(r.notes));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("seed: an update leaves an edited seed alone, with a note and no conflict", () => {
+  const { dir, statePath } = tmp();
+  install(seedPayload(dir), DATE, statePath);
+  const sha = seedEntry(statePath, dir)!.sha256;
+  const edited = editIndex(dir);
+  for (const n of [1, 2]) {
+    const u = install(seedPayload(dir, SEED2), DATE, statePath);
+    assert.deepEqual(u.conflicts, [], `update ${n}`);
+    assert.equal(readFileSync(join(dir, "memory", "MEMORY.md"), "utf8"), edited, `update ${n} bytes`);
+    assert.ok(u.notes.some((x) => /kept .*MEMORY\.md: it is yours now/.test(x)), JSON.stringify(u.notes));
+    const e = seedEntry(statePath, dir)!;
+    assert.equal(e.seed, true);
+    assert.equal(e.standingConflict, undefined);
+    assert.equal(e.sha256, sha, `update ${n} keeps the recorded sha256`);
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("seed: an update replaces an unedited seed with the new seed text", () => {
+  const { dir, statePath } = tmp();
+  install(seedPayload(dir), DATE, statePath);
+  const u = install(seedPayload(dir, SEED2), DATE, statePath);
+  assert.deepEqual(u.conflicts, []);
+  assert.equal(readFileSync(join(dir, "memory", "MEMORY.md"), "utf8"), SEED2.trimEnd() + "\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("seed: an edited old non-seed index is kept, becomes a seed, its standing conflict clears", () => {
+  const { dir, statePath } = tmp();
+  install(seedPayload(dir, SEED, "claude", false), DATE, statePath); // the old rule index, conduct-created
+  const edited = editIndex(dir);
+  const old = install(seedPayload(dir, SEED2, "claude", false), DATE, statePath);
+  assert.equal(old.conflicts.length, 1, "today's behavior: a conflict");
+  assert.equal(seedEntry(statePath, dir)!.standingConflict, "install");
+  const u = install(seedPayload(dir, SEED2), DATE, statePath);
+  assert.deepEqual(u.conflicts, []);
+  assert.equal(readFileSync(join(dir, "memory", "MEMORY.md"), "utf8"), edited);
+  const e = seedEntry(statePath, dir)!;
+  assert.equal(e.seed, true);
+  assert.equal(e.standingConflict, undefined);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+for (const [label, change] of [
+  ["converted to CRLF", (s: string) => s.replace(/\n/g, "\r\n")],
+  ["a trailing space stripped", (s: string) => s.replace("short. \n", "short.\n")],
+] as const) {
+  test(`seed: a seed ${label} is kept as edited, on update and on uninstall`, () => {
+    const { dir, statePath } = tmp();
+    const seedText = SEED.replace("short.\n", "short. \n"); // a line with a trailing space
+    install(seedPayload(dir, seedText), DATE, statePath);
+    const p = join(dir, "memory", "MEMORY.md");
+    const changed = change(readFileSync(p, "utf8"));
+    writeFileSync(p, changed, "utf8");
+    const u = install(seedPayload(dir, SEED2), DATE, statePath);
+    assert.deepEqual(u.conflicts, [], "update: no conflict");
+    assert.equal(readFileSync(p, "utf8"), changed, "update: bytes unchanged");
+    const un = uninstall(dir, "claude", {}, statePath);
+    assert.deepEqual(un.conflicts, [], "uninstall: no conflict");
+    assert.equal(readFileSync(p, "utf8"), changed, "uninstall: bytes unchanged");
+    assert.equal(readState(statePath).state.installs.length, 0, "no record retained");
+    rmSync(dir, { recursive: true, force: true });
+  });
+}
+
+test("seed: conduct's old index in the user's own file is taken out when found, kept when edited", () => {
+  const USER = "# My memory\n\nmy notes\n";
+  // Found: the region comes out, the user's file is as it was before conduct.
+  {
+    const { dir, statePath } = tmp();
+    const p = join(dir, "memory", "MEMORY.md");
+    mkdirSync(join(dir, "memory"), { recursive: true });
+    writeFileSync(p, USER, "utf8");
+    install(seedPayload(dir, SEED, "claude", false), DATE, statePath); // appended (created: false)
+    assert.notEqual(readFileSync(p, "utf8"), USER);
+    const u = install(seedPayload(dir, SEED2), DATE, statePath);
+    assert.deepEqual(u.conflicts, []);
+    assert.equal(readFileSync(p, "utf8"), USER, "found: taken out");
+    assert.equal(seedEntry(statePath, dir), undefined, "found: entry dropped");
+    assert.ok(u.notes.some((n) => /removed conduct's old rule index from your/.test(n)), JSON.stringify(u.notes));
+    rmSync(dir, { recursive: true, force: true });
+  }
+  // Edited: the bytes stay, no conflict, the entry is dropped.
+  {
+    const { dir, statePath } = tmp();
+    const p = join(dir, "memory", "MEMORY.md");
+    mkdirSync(join(dir, "memory"), { recursive: true });
+    writeFileSync(p, USER, "utf8");
+    install(seedPayload(dir, SEED, "claude", false), DATE, statePath);
+    const edited = editIndex(dir);
+    const u = install(seedPayload(dir, SEED2), DATE, statePath);
+    assert.deepEqual(u.conflicts, []);
+    assert.equal(readFileSync(p, "utf8"), edited, "edited: kept");
+    assert.equal(seedEntry(statePath, dir), undefined, "edited: entry dropped");
+    assert.ok(u.notes.some((n) => /kept your .*MEMORY\.md as it is/.test(n)), JSON.stringify(u.notes));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("seed: a seed laid over a deleted file is recorded as created, and uninstall removes the file", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "memory", "MEMORY.md");
+  mkdirSync(join(dir, "memory"), { recursive: true });
+  writeFileSync(p, "# Mine\n", "utf8");
+  install(seedPayload(dir, SEED, "claude", false), DATE, statePath); // prior entry: created false
+  assert.equal(seedEntry(statePath, dir)!.created, false);
+  rmSync(p);
+  install(seedPayload(dir), DATE, statePath);
+  const e = seedEntry(statePath, dir)!;
+  assert.equal(e.created, true);
+  assert.equal(e.seed, true);
+  uninstall(dir, "claude", {}, statePath);
+  assert.ok(!existsSync(p), "uninstall removes the file it laid");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("seed: a file the user already had is never appended to or owned", () => {
+  for (const [label, USER, headingNote] of [
+    ["no heading", "# My memory\n\nmine\n", true],
+    ["with a heading", "# My memory\n\n## CONTINUE HERE\nmine\n", false],
+  ] as const) {
+    const { dir, statePath } = tmp();
+    const p = join(dir, "memory", "MEMORY.md");
+    mkdirSync(join(dir, "memory"), { recursive: true });
+    writeFileSync(p, USER, "utf8");
+    const r = install(seedPayload(dir), DATE, statePath);
+    assert.deepEqual(r.conflicts, [], label);
+    assert.equal(readFileSync(p, "utf8"), USER, `${label}: not appended to`);
+    assert.equal(seedEntry(statePath, dir), undefined, `${label}: not owned`);
+    const noted = r.notes.some((n) => /kept your .*MEMORY\.md; add a "## CONTINUE HERE" section/.test(n));
+    assert.equal(noted, headingNote, `${label}: ${JSON.stringify(r.notes)}`);
+    uninstall(dir, "claude", {}, statePath);
+    assert.equal(readFileSync(p, "utf8"), USER, `${label}: uninstall leaves it`);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("seed: a second harness in the folder does not own the index", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "memory", "MEMORY.md");
+  install(seedPayload(dir), DATE, statePath);
+  const laid = readFileSync(p, "utf8");
+  install(seedPayload(dir, SEED, "codex"), DATE, statePath);
+  assert.equal(seedEntry(statePath, dir, "codex"), undefined, "codex does not own it");
+  uninstall(dir, "codex", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), laid, "codex uninstall leaves it byte for byte");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("seed: uninstall removes an unedited seed and keeps an edited one without a conflict", () => {
+  {
+    const { dir, statePath } = tmp();
+    install(seedPayload(dir), DATE, statePath);
+    const un = uninstall(dir, "claude", {}, statePath);
+    assert.deepEqual(un.conflicts, []);
+    assert.ok(!existsSync(join(dir, "memory", "MEMORY.md")), "unedited: removed");
+    rmSync(dir, { recursive: true, force: true });
+  }
+  {
+    const { dir, statePath } = tmp();
+    install(seedPayload(dir), DATE, statePath);
+    const edited = editIndex(dir);
+    const un = uninstall(dir, "claude", {}, statePath);
+    assert.deepEqual(un.conflicts, [], "edited: no conflict");
+    assert.equal(readFileSync(join(dir, "memory", "MEMORY.md"), "utf8"), edited, "edited: kept");
+    assert.ok(un.notes.some((n) => /kept .*MEMORY\.md \(edited since install\)/.test(n)), JSON.stringify(un.notes));
+    assert.equal(readState(statePath).state.installs.length, 0, "record removed");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an update with nothing new leaves the modified time alone", () => {
+  const { dir, statePath } = tmp();
+  install(payload(dir), DATE, statePath);
+  const old = new Date("2000-01-01T00:00:00Z");
+  for (const f of ["CLAUDE.md", ".mcp.json"]) utimesSync(join(dir, f), old, old);
+  install(payload(dir), DATE, statePath);
+  for (const f of ["CLAUDE.md", ".mcp.json"]) {
+    assert.equal(statSync(join(dir, f)).mtime.getUTCFullYear(), 2000, f);
+  }
+  assert.ok(readState(statePath).state.installs[0]!.artifacts.every((a) => a.writtenAndVerified));
   rmSync(dir, { recursive: true, force: true });
 });

@@ -41,6 +41,19 @@ export interface PayloadArtifact {
   markdownRegion?: string; // markdown: the region text to insert or replace
   json?: Json; // json: the object to merge in
   jsonKeyPaths?: string[]; // json: the dotted paths we own (for uninstall)
+  // markdown: seed the file once (the memory index); see install's seed rules.
+  seed?: boolean;
+}
+
+// A memory index section the startup hook reads: "## CONTINUE HERE" at the
+// end of the line or before a character that is not a letter or digit.
+const CONTINUE_HEADING = /^## CONTINUE HERE(?![A-Za-z0-9])/m;
+
+// Is a seeded file unedited since conduct last wrote it? Judged on the whole
+// file's canonical hash against the record, never by searching for the
+// region text, so an edit anywhere in the file counts.
+function seedUnedited(existing: string, entry: Artifact): boolean {
+  return hashCanonical(existing) === entry.sha256;
 }
 
 export interface Payload {
@@ -190,10 +203,65 @@ export function install(
     const cs = collisionState(pa.path, prior);
     let merged: string;
     let region: Artifact["region"];
+    // Set for a seed laid over an absent file: conduct created it, whatever a
+    // prior entry said, so uninstall can remove it again.
+    let createdNow: boolean | undefined;
 
     if (pa.format === "markdown") {
-      const recordedText = priorRegionText(prior, pa.path);
-      const r = upsertMarkdownRegion(existing, recordedText, pa.markdownRegion ?? "");
+      const priorArt = prior?.artifacts.find((x) => x.path === pa.path);
+      let r: ReturnType<typeof upsertMarkdownRegion> | undefined;
+      if (pa.seed) {
+        // The seed rules. A seeded file is written once and is the user's as
+        // soon as they edit it: never rewritten, never a conflict.
+        if (!existedBefore) {
+          r = upsertMarkdownRegion("", "", pa.markdownRegion ?? "");
+          createdNow = true;
+        } else if (!priorArt) {
+          // The user's own file, or another harness's seed: never appended to
+          // or owned, so no uninstall of this harness can empty it.
+          const tail = CONTINUE_HEADING.test(existing.replace(/\r/g, ""))
+            ? ""
+            : `; add a "## CONTINUE HERE" section for the startup hook`;
+          notes.push(`kept your ${pa.path}${tail}`);
+          continue;
+        } else if (priorArt.created === true) {
+          // A file conduct created (a seed, or the old rule index): replaced
+          // while unedited. An equal hash whose region text is no longer found
+          // (CRLF, a stripped trailing space) counts as edited.
+          if (seedUnedited(existing, priorArt)) {
+            const u = upsertMarkdownRegion(existing, priorArt.region.recordedText ?? "", pa.markdownRegion ?? "");
+            if (u.status !== "conflict") r = u;
+          }
+          if (!r) {
+            const kept: Artifact = { ...priorArt, region: { ...priorArt.region }, seed: true };
+            delete kept.standingConflict;
+            upsertArtifact(rec, kept);
+            notes.push(`kept ${pa.path}: it is yours now; conduct never rewrites an edited memory index`);
+            upsertInstall(state, rec);
+            writeState(state, statePath);
+            continue;
+          }
+        } else {
+          // conduct's old rule index appended to the user's own file: take it
+          // out when found, else leave the file. Either way the file is the
+          // user's again, as a fresh install over it would leave it.
+          const recorded = priorArt.region.recordedText ?? "";
+          const rm = recorded === "" ? undefined : removeMarkdownRegion(existing, recorded, priorArt.region.separator);
+          if (rm && rm.status === "removed") {
+            if (rm.merged !== existing) writeAtomic(pa.path, rm.merged);
+            notes.push(`removed conduct's old rule index from your ${pa.path}; the rules carry it now`);
+          } else if (rm) {
+            notes.push(`kept your ${pa.path} as it is; conduct's old index in it was edited`);
+          } else {
+            notes.push(`kept your ${pa.path}`);
+          }
+          rec.artifacts = rec.artifacts.filter((a) => a.path !== pa.path);
+          upsertInstall(state, rec);
+          writeState(state, statePath);
+          continue;
+        }
+      }
+      if (!r) r = upsertMarkdownRegion(existing, priorRegionText(prior, pa.path), pa.markdownRegion ?? "");
       if (r.status === "conflict") {
         conflicts.push(pa.path);
         notes.push(`conflict: ${pa.path} (our markdown region was edited)`);
@@ -231,7 +299,7 @@ export function install(
         ...(separator !== undefined ? { separator } : {}),
         hash: hashCanonical(pa.markdownRegion ?? ""),
       };
-      notes.push(`${cs}: ${r.status} markdown region in ${pa.path}`);
+      notes.push(createdNow ? `seeded ${pa.path}` : `${cs}: ${r.status} markdown region in ${pa.path}`);
     } else if (pa.format === "json" || pa.format === "toml") {
       // The recorded prior object is what lets update REPAIR an owned value we
       // shipped wrong: on-disk == recorded means ours-untouched (replace);
@@ -351,7 +419,9 @@ export function install(
       continue;
     }
 
-    writeAtomic(pa.path, merged);
+    // An update with nothing new leaves the file alone: no rewrite, so its
+    // modified time stays and a symlink at the path is not replaced.
+    if (!(existedBefore && merged === existing)) writeAtomic(pa.path, merged);
     const verify = readFileOr(pa.path, "");
     const writtenAndVerified = hashCanonical(verify) === hashCanonical(merged);
     upsertArtifact(rec, {
@@ -361,8 +431,10 @@ export function install(
       region,
       writtenAndVerified,
       // created carries forward across updates: what matters is whether the FIRST
-      // install found a file here, not whether this re-install did.
-      created: prior?.artifacts.find((x) => x.path === pa.path)?.created ?? !existedBefore,
+      // install found a file here, not whether this re-install did. A seed laid
+      // over an absent file is conduct's, whatever a prior entry said.
+      created: createdNow ?? prior?.artifacts.find((x) => x.path === pa.path)?.created ?? !existedBefore,
+      ...(pa.seed && pa.format === "markdown" ? { seed: true } : {}),
     });
     upsertInstall(state, rec);
     writeState(state, statePath); // ledger after each artifact (crash-safe)
@@ -540,7 +612,18 @@ export function uninstall(
         notes.push(`removed our ${what} from ${a.path}`);
       }
     };
-    if (a.format === "markdown") {
+    if (a.format === "markdown" && a.seed) {
+      // A seed comes out only while unedited. Edited (by hash, or its region
+      // text no longer found) it is the user's: kept, and not a conflict.
+      const r = seedUnedited(existing, a)
+        ? removeMarkdownRegion(existing, a.region.recordedText ?? "", a.region.separator)
+        : undefined;
+      if (!r || r.status === "conflict") {
+        notes.push(`kept ${a.path} (edited since install)`);
+        continue;
+      }
+      finish(r.merged, "region");
+    } else if (a.format === "markdown") {
       const r = removeMarkdownRegion(existing, a.region.recordedText ?? "", a.region.separator);
       if (r.status === "conflict") {
         conflicts.push(a.path);

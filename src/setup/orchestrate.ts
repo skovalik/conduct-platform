@@ -58,7 +58,8 @@ import { discoverabilitySheet } from "../onboarding/discoverability.ts";
 import { renderGuidedRun } from "../onboarding/guided-run.ts";
 import { renderOffer } from "../onboarding/rule-split.ts";
 import { MANIFEST, type DepTier } from "../manifest/manifest.ts";
-import type { Scope, InstallProfile } from "../lifecycle/types.ts";
+import type { Scope, InstallProfile, Artifact } from "../lifecycle/types.ts";
+import { hashCanonical } from "../lifecycle/hash.ts";
 
 export type SetupVerb = "install" | "update" | "uninstall" | "resume" | "rollback" | "rules" | "doctor";
 
@@ -708,8 +709,7 @@ export function runSetup(input: SetupInput): SetupReport {
     // untouched content, and a marker- or secret-shaped string in a file this
     // run deliberately did not write must not flip a conflict-skip into a
     // gate-fail rollback. They surface through op.conflicts instead.
-    const installedPaths =
-      op.record?.artifacts.filter((a) => !a.standingConflict).map((a) => a.path) ?? [];
+    const installedPaths = gatedPaths(op.record?.artifacts ?? []);
     const verify = verifyInstall(dest, {
       files: installedPaths,
       mcpHandshake: input.verifyMcp !== false,
@@ -768,6 +768,24 @@ export function runSetup(input: SetupInput): SetupReport {
   }
 }
 
+// The files the gate and doctor check: every recorded artifact except one with
+// a standing conflict (the user's untouched content) and a seeded file the
+// user has edited (theirs now: a `${...}` line or a dead link in their memory
+// index must never fail the gate or roll the install back).
+function gatedPaths(artifacts: Artifact[]): string[] {
+  return artifacts
+    .filter((a) => !a.standingConflict)
+    .filter((a) => {
+      if (!a.seed) return true;
+      try {
+        return hashCanonical(readFileSync(a.path, "utf8")) === a.sha256;
+      } catch {
+        return true; // a missing seed is the gate's to report
+      }
+    })
+    .map((a) => a.path);
+}
+
 // doctor: re-run the verification gate (including MCP handshakes) against an
 // existing install's recorded artifacts, any time, changing nothing. This is the
 // post-install repair loop the first user lacked: dead wiring shows up in one
@@ -784,7 +802,7 @@ export function runDoctor(input: SetupInput): SetupReport {
     notes.push("doctor: no install record for this root and harness; nothing to check");
     return { verb: "doctor", offers: [], usedFallback: false, onboarding: onboarding(), notes, errors: [] };
   }
-  const files = rec.artifacts.filter((a) => !a.standingConflict).map((a) => a.path);
+  const files = gatedPaths(rec.artifacts);
   const docProfile = rec.profile ?? "personal";
   const docBlocked = docProfile === "enterprise" ? doctorBlockedServers(input.root) : undefined;
   // Doctor starts only the servers the user accepted (minus, on enterprise, any
