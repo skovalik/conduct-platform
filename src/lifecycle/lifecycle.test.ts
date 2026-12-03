@@ -1361,3 +1361,35 @@ test("an update with nothing new leaves the modified time alone", () => {
   assert.ok(readState(statePath).state.installs[0]!.artifacts.every((a) => a.writtenAndVerified));
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("seed: an old second harness's update never empties the index another harness or the user owns", () => {
+  // Two harnesses installed under the old rules: claude created the index,
+  // codex adopted the same text (created: false). Codex updating first must
+  // leave the file alone; claude's update then replaces its unedited index.
+  {
+    const { dir, statePath } = tmp();
+    const p = join(dir, "memory", "MEMORY.md");
+    install(seedPayload(dir, SEED, "claude", false), DATE, statePath);
+    install(seedPayload(dir, SEED, "codex", false), DATE, statePath);
+    const laid = readFileSync(p, "utf8");
+    const u = install(seedPayload(dir, SEED2, "codex"), DATE, statePath);
+    assert.deepEqual(u.conflicts, []);
+    assert.equal(readFileSync(p, "utf8"), laid, "codex's update leaves claude's index as it was");
+    assert.equal(seedEntry(statePath, dir, "codex"), undefined, "codex drops its entry");
+    install(seedPayload(dir, SEED2, "claude"), DATE, statePath);
+    assert.equal(readFileSync(p, "utf8"), SEED2.trimEnd() + "\n", "claude's unedited index is replaced");
+    rmSync(dir, { recursive: true, force: true });
+  }
+  // The user's own file that held exactly conduct's old index text.
+  {
+    const { dir, statePath } = tmp();
+    const p = join(dir, "memory", "MEMORY.md");
+    mkdirSync(join(dir, "memory"), { recursive: true });
+    writeFileSync(p, SEED.trimEnd() + "\n", "utf8");
+    install(seedPayload(dir, SEED, "claude", false), DATE, statePath); // adopted, created: false
+    const before = readFileSync(p, "utf8");
+    install(seedPayload(dir, SEED2), DATE, statePath);
+    assert.equal(readFileSync(p, "utf8"), before, "never emptied");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

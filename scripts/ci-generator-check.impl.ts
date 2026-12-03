@@ -57,9 +57,11 @@ function mcpServerNames(path: string): string[] {
 }
 
 // The bash the hook runs under. On Windows, Git's bash at the paths
-// run-hook.cmd tries first, never a bare `bash` (that can be WSL's); elsewhere
-// the system bash (bash 3.2 on macOS). Undefined when Windows has neither.
+// run-hook.cmd tries first, never a bare `bash` (that can be WSL's); on macOS
+// the system bash 3.2 at /bin/bash, run with /usr/bin first on PATH so the
+// hook's awk is BSD awk; elsewhere `bash`. Undefined when Windows has neither.
 function hookBash(): string | undefined {
+  if (process.platform === "darwin") return "/bin/bash";
   if (process.platform !== "win32") return "bash";
   return ["C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files (x86)\\Git\\bin\\bash.exe"].find((p) =>
     existsSync(p),
@@ -78,7 +80,11 @@ function checkHookPrints(dest: string, index: string, label: string): string[] {
   const lines = readFileSync(index, "utf8").split("\n");
   writeFileSync(index, lines.map((l) => (l.includes("{{CONTINUE_HERE}}") ? nonce : l)).join("\n"), "utf8");
   const run = spawnSync(bash, [join(dest, ".conduct-platform", "hooks", "session-start")], {
-    env: { ...process.env, CLAUDE_PROJECT_DIR: dest },
+    env: {
+      ...process.env,
+      CLAUDE_PROJECT_DIR: dest,
+      ...(process.platform === "darwin" ? { PATH: "/usr/bin:/bin:" + (process.env["PATH"] ?? "") } : {}),
+    },
     input: "",
     encoding: "utf8",
   });

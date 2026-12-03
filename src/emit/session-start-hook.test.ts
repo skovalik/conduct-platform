@@ -19,7 +19,12 @@ const HEADER = "CONTINUE HERE, from memory/MEMORY.md as last saved. Check it aga
 const CUT = "(cut at 2,000 bytes; the rest is in memory/MEMORY.md)";
 const CAP = 2000;
 
+// On macOS the system bash 3.2 at /bin/bash, with /usr/bin first on PATH so the
+// hook's awk is BSD awk, not a Homebrew gawk the runner may put ahead of it.
+const DARWIN_PATH = "/usr/bin:/bin";
+
 function hookBash(): string | undefined {
+  if (process.platform === "darwin") return "/bin/bash";
   if (process.platform !== "win32") return "bash";
   return ["C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files (x86)\\Git\\bin\\bash.exe"].find((p) =>
     existsSync(p),
@@ -45,6 +50,7 @@ function runHook(dir: string, stdinCwd = false): { stdout: Buffer; status: numbe
   const env: Record<string, string | undefined> = { ...process.env };
   delete env["CLAUDE_PROJECT_DIR"];
   if (!stdinCwd) env["CLAUDE_PROJECT_DIR"] = dir;
+  if (process.platform === "darwin") env["PATH"] = DARWIN_PATH + ":" + (env["PATH"] ?? "");
   const r = spawnSync(BASH!, [HOOK], {
     env,
     input: stdinCwd ? JSON.stringify({ session_id: "x", cwd: dir, source: "startup" }) : "",
@@ -196,5 +202,12 @@ test("hook: a cp1252 byte in the section exits 0 with JSON that parses after a l
     const b = body(context(dir));
     assert.equal(b.length, 1);
     assert.ok(b[0]!.startsWith("Caf") && b[0]!.endsWith(" entry"), JSON.stringify(b));
+  });
+});
+
+test("hook: a heading-shaped line inside a fenced code block stays in the section", { skip: SKIP }, () => {
+  const section = ["Next: build it.", "```bash", "# build the bundle", "## not a heading", "npm run build", "```", "Then: ship."];
+  withProject(index(section.join("\n") + "\n"), {}, (dir) => {
+    assert.deepEqual(body(context(dir)), section);
   });
 });

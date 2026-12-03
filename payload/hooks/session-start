@@ -62,8 +62,11 @@ LC_ALL=C awk '
     }
     next
   }
-  # It ends at the next "# " or "## " heading.
-  /^# / || /^## / { exit }
+  # A fenced code block (``` or ~~~, indented up to three spaces) is kept
+  # whole: a shell comment inside it is not a heading.
+  /^ ? ? ?(```|~~~)/ { infence = !infence; lines[++n] = $0; next }
+  # It ends at the next "# " or "## " heading outside a fence.
+  !infence && (/^# / || /^## /) { exit }
   # A line still holding the seed token is dropped; a real entry below it stays.
   index($0, "{{CONTINUE_HERE}}") > 0 { next }
   { lines[++n] = $0 }

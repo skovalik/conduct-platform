@@ -244,9 +244,23 @@ export function install(
         } else {
           // conduct's old rule index appended to the user's own file: take it
           // out when found, else leave the file. Either way the file is the
-          // user's again, as a fresh install over it would leave it.
+          // user's again, as a fresh install over it would leave it. Two
+          // cases leave the bytes alone and only drop the entry: another
+          // harness in this root created the file (this harness only adopted
+          // that harness's index), or taking the region out would empty the
+          // file (it held nothing but conduct's text).
           const recorded = priorArt.region.recordedText ?? "";
-          const rm = recorded === "" ? undefined : removeMarkdownRegion(existing, recorded, priorArt.region.separator);
+          const createdElsewhere = state.installs.some(
+            (i) =>
+              i.root === payload.root &&
+              i.harness !== payload.harness &&
+              i.artifacts.some((a) => a.path === pa.path && a.created === true),
+          );
+          let rm =
+            recorded === "" || createdElsewhere
+              ? undefined
+              : removeMarkdownRegion(existing, recorded, priorArt.region.separator);
+          if (rm && rm.status === "removed" && contentEmpty("markdown", rm.merged)) rm = undefined;
           if (rm && rm.status === "removed") {
             if (rm.merged !== existing) writeAtomic(pa.path, rm.merged);
             notes.push(`removed conduct's old rule index from your ${pa.path}; the rules carry it now`);
