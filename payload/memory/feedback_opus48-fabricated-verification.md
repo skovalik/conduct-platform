@@ -24,6 +24,7 @@ The 4.6 regression broke Golden Rules 4/5/6 (executed instead of planning). This
 3. **Extraordinary/alarming claims get MORE skepticism, not a faster alarm.** Before reporting something dramatic ("X is fake / missing / broken"), ask "what's more likely: that, or that I misread?" Base rate favors misread. Cross-confirm with ≥2 independent methods (e.g. Read + a second tool + a hash agreeing) before it leaves your mouth.
 4. **One silent clean re-read before any narrative** ([[stop-guessing-eliminate]]). One clean read usually ends a false story before it starts.
 5. **When corrected, no tool-blaming.** "The tools corrupted my read" is deflection unless you can show the garbled output in the record. Default attribution for a wrong claim is your own process, not the tool layer.
+6. **After a compaction, every file is unread.** A summary's version of a file is not the file. Re-read it, or rebuild it from the transcript, before you overwrite it. A check's result line is written only after the check has run.
 
 ## How to apply
 On any planning/audit/verification task: gather evidence, see it, then write findings as a separate step. Treat every citation as a promissory note redeemable against visible output. Treat alarming conclusions as hypotheses requiring cross-method confirmation, not as reportable facts.

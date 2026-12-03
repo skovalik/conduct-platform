@@ -18,5 +18,6 @@ Before any destructive or wide-reaching edit, re-read the exact scope {{USER_NAM
 6. If a change naturally suggests "and we should also…", STOP and propose it separately.
 7. Before a regex or a sweep writes anything, list its matches, the anchors it relies on, the count, and the diff; run it only when that list matches the request.
 8. End only processes you started, by the handle you got when you started them (a PID or a task ID). Never stop processes by name or pattern: that can take down the user's own sessions and tools.
+9. Before any delete, overwrite or forced command, list what it will touch and check the targets for junctions and symlinks: deleting through a link deletes the real folder it points at. Never use `--force` to get past a failure you have not explained. A worktree's junctions are unlinked (on Windows, `cmd /c rmdir`, no `/s`) and confirmed gone before the worktree is removed, and helpers never create or remove worktrees.
 
 See [[production-explicit-auth-only]], [[audit-means-report]], [[plan-before-code]].

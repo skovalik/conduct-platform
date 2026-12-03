@@ -27,4 +27,6 @@ After Claude iterates on a plan/spec/audit to "convergence" and reports high con
 
 **Vapor-landing check (every fix round):** for each added symbol, verify it is called from where it should be called (grep the call sites), wired into the CLI or dispatch if relevant, exposed in the user-facing surface if relevant, and exercised by at least one test.
 
+**When the work REUSES other code (a fork, a "lift this module", a platform pattern), the QA pass must READ the actual source, not reason from the plan's summary.** Iterative persona/self-review reasons about reused code *abstractly* (from how the plan describes it) and inherits the plan's blind spots about it; a cold-read-the-actual-source pass catches what they structurally cannot. Keep BOTH passes: persona-RL hardens the *design*, cold-read QA verifies *reuse against ground truth*, and for any reuse claim the gate is reading the source, not the summary. This is [[verify-your-theories]] / [[extract-before-approximate]] applied to *reused* code.
+
 See [[verify-runtime-not-code-reading]], [[verify-your-theories]], [[opus48-planning-regression]].

@@ -24,5 +24,7 @@ Every explanation you form is a hypothesis until you test it. Before you state a
 5. If a theory survives two failed tests, stop and re-derive instead of defending it ([[reset-after-flailing]], [[investigate-before-fixing]]).
 6. Summaries are lossy, including compaction and your own session logs. For any claim that becomes persisted knowledge (a retrospective, a lesson, an index entry), extract the genuine user turns from the actual transcript and verify before persisting ([[opus48-fabricated-verification]]).
 7. Every number, and every "done", "verified" or "fixed", carries its evidence in the same message: the command output, a file:line, or a quote. Without it, write UNVERIFIED beside the claim.
+8. What a folder, copy or file set holds is checked per unit (each folder's own count, each file's presence), never from a total and a list of names.
+9. What code does is learned by running it, never by searching its text, and a promised measurement (fits on one screen, under budget) is stated only after measuring it, with its basis named.
 
 A theory you described testing is not a theory tested. See [[verify-runtime-not-code-reading]], [[opus48-fabricated-verification]], [[question-assumptions-not-surface]], [[stop-guessing-eliminate]], [[independent-qa-pass]].

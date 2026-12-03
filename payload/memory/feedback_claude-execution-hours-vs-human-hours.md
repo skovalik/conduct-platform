@@ -14,3 +14,10 @@ Hour estimates in plans and effort tables are HUMAN-ENGINEER hours. Claude-execu
 2. When {{USER_NAME}} says the estimates are wildly off, assume the error is in the magnitude of the discount; recalibrate down before re-quoting.
 3. When a deferral is justified by "calendar pressure" or "scope this down for the deadline," re-examine it under the recalibrated rate; the justification usually evaporates. Bring the work back into scope unless a substantive (non-calendar) reason remains.
 4. Plans' effort tables remain right for human planning. They are not the basis for "what Claude can ship this session."
+5. **RL/QA review personas estimate in human-consultant-hours by default, and it leaks into the plan.** When folding a subagent's cost/effort/economics finding, recalibrate it to Claude-clock BEFORE it shapes a recommendation, or tell the persona to estimate in Claude-accelerated terms. A subagent's human-hours number must never become the plan's headline or the basis for a "don't build it" conclusion.
+
+6. **No hours in plans for an approver or client at all.** Plans carry phases and gates; any hours number is {{USER_NAME}}'s to set.
+
+7. **A deadline heard in a meeting is not a scope constraint.** Order work by dependencies, outside inputs and {{USER_NAME}}'s decisions; never trim scope to a calendar {{USER_NAME}} has not asked me to plan to. A promise {{USER_NAME}} made in a meeting about my build speed is {{USER_NAME}}'s to manage; it is never a question in a plan review.
+
+See [[execution-discipline]], [[opus48-planning-regression]].
