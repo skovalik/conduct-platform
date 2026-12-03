@@ -20,7 +20,8 @@ import type { InstallState, InstallRecord } from "./types.ts";
 // version-1 records read fine and simply behave conservatively without them).
 // 3: artifacts gained `standingConflict` (a conflict outcome that survives the
 // OpResult). The enterprise profile field and the bundled-tools ledger ride this
-// same version when their arcs land. All additions optional; older records read
+// same version when their arcs land, and so does the markdown region's
+// `separator` (the line breaks an insert added before our region). All additions optional; older records read
 // fine. writeState stamps the current version on every write, so an upgraded
 // file declares the shape it actually holds.
 export const SCHEMA_VERSION = 3;

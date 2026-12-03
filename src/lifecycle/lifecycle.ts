@@ -219,9 +219,16 @@ export function install(
         continue;
       }
       merged = r.merged;
+      // An insert records the separator it wrote; a replace or an unchanged
+      // update carries the prior entry's (or its absence, for older records).
+      const separator =
+        r.status === "inserted"
+          ? r.separator
+          : prior?.artifacts.find((x) => x.path === pa.path)?.region.separator;
       region = {
         format: "markdown",
         recordedText: (pa.markdownRegion ?? "").trimEnd(),
+        ...(separator !== undefined ? { separator } : {}),
         hash: hashCanonical(pa.markdownRegion ?? ""),
       };
       notes.push(`${cs}: ${r.status} markdown region in ${pa.path}`);
@@ -511,7 +518,7 @@ export function uninstall(
       }
     };
     if (a.format === "markdown") {
-      const r = removeMarkdownRegion(existing, a.region.recordedText ?? "");
+      const r = removeMarkdownRegion(existing, a.region.recordedText ?? "", a.region.separator);
       if (r.status === "conflict") {
         conflicts.push(a.path);
         notes.push(`conflict: ${a.path} (our region was edited; left in place)`);

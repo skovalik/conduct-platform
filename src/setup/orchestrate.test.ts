@@ -1232,3 +1232,29 @@ test("enterprise: the disclosure sheet names a server an earlier install left wi
   assert.ok(line.includes("recall"), "the sheet names the server still wired: " + JSON.stringify(sheet.split("\n").filter((l) => /MCP|wired/.test(l))));
   rmSync(dest, { recursive: true, force: true });
 });
+
+test("a user's own AGENTS.md comes back byte-identical after install, update and uninstall", () => {
+  const dest = destDir();
+  const seed = "# Mine\n\nMy notes.\n";
+  writeFileSync(join(dest, "AGENTS.md"), seed, "utf8");
+  const base = {
+    root: dest,
+    scope: "project" as const,
+    harness: "claude",
+    tokenMap: TOKENS,
+    tiers: ["core" as const],
+    committedAt: "2026-06-16",
+    packageRoot: REPO,
+    statePath: join(dest, "_state.json"),
+    emitRunner: FAIL_RUNNER,
+    verifyMcp: false, // hermetic: never spawn an MCP server in unit tests
+    acceptedTools: [],
+  };
+  assert.deepEqual(runSetup(base).errors, []);
+  const installed = readFileSync(join(dest, "AGENTS.md"), "utf8");
+  assert.deepEqual(runVerb("update", base).errors, []);
+  assert.equal(readFileSync(join(dest, "AGENTS.md"), "utf8"), installed, "the update changes nothing");
+  runVerb("uninstall", base);
+  assert.equal(readFileSync(join(dest, "AGENTS.md"), "utf8"), seed);
+  rmSync(dest, { recursive: true, force: true });
+});

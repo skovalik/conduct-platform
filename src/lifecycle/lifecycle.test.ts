@@ -815,3 +815,187 @@ test("removeOwned reports an absent key as `absent` and leaves an unparseable fi
   assert.deepEqual(entryFor(statePath, other)!.region.keyPaths, ["mcpServers.serena"], "and so is its entry");
   rmSync(dir, { recursive: true, force: true });
 });
+
+// ---------- F1 and F2: markdown round trips (the smoke test's F1 and F2) ----------
+
+const STUB = "@./AGENTS.md\n";
+
+// The one payload helper for every markdown test below. A test that targets a
+// file other than CLAUDE.md passes its path as the fourth argument.
+function mdPayload(
+  dir: string,
+  region: string = REGION,
+  harness = "claude",
+  path = join(dir, "CLAUDE.md"),
+): Payload {
+  return {
+    harness,
+    scope: "project",
+    root: dir,
+    formatVersion: "0.0.0",
+    tokenMap: {},
+    artifacts: [{ path, format: "markdown", markdownRegion: region }],
+  };
+}
+
+// Make the record look like one from before separators were recorded. Read
+// through a cast, so the red run fails on its assertion, not on a type.
+function dropSeparator(statePath: string): void {
+  const { state } = readState(statePath);
+  for (const inst of state.installs) {
+    for (const a of inst.artifacts) delete (a.region as { separator?: string }).separator;
+  }
+  writeState(state, statePath);
+}
+
+test("F1: an update with unchanged text leaves an owned markdown file byte-identical", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "AGENTS.md");
+  const T = "# Rules\n\nVerify.\n";
+  install(mdPayload(dir, T, "claude", p), DATE, statePath);
+  const first = readFileSync(p, "utf8");
+  const u1 = install(mdPayload(dir, T, "claude", p), DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), first, "update 1");
+  install(mdPayload(dir, T, "claude", p), DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), first, "update 2");
+  assert.ok(u1.notes.some((n) => /unchanged markdown region/.test(n)), JSON.stringify(u1.notes));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("F1: an update with new text replaces the region without growing the file", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "AGENTS.md");
+  install(mdPayload(dir, "# Rules\n\nVerify.\n", "claude", p), DATE, statePath);
+  install(mdPayload(dir, "# Rules\n\nVerify at runtime.\n", "claude", p), DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), "# Rules\n\nVerify at runtime.\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+for (const [label, seed] of [
+  ["one final newline", "# Mine\n\nMy notes.\n"],
+  ["its own run of blank lines", "# Mine\n\n\n\nSpaced.\n"],
+  ["no final newline", "# Mine, no final newline"],
+  ["blank lines at the end", "# Mine\n\nEnds wide.\n\n\n"],
+  ["CRLF line endings", "# Mine\r\nMy notes.\r\n"],
+] as const) {
+  test(`F2: uninstall restores a user's file byte for byte (${label})`, () => {
+    const { dir, statePath } = tmp();
+    const p = join(dir, "CLAUDE.md");
+    writeFileSync(p, seed, "utf8");
+    install(mdPayload(dir, STUB), DATE, statePath);
+    const u = uninstall(dir, "claude", {}, statePath);
+    assert.deepEqual(u.conflicts, []);
+    assert.equal(readFileSync(p, "utf8"), seed);
+    rmSync(dir, { recursive: true, force: true });
+  });
+}
+
+test("F2: an update keeps the recorded separator, so uninstall still restores the file", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  const seed = "# Mine\n\nMy notes.\n";
+  writeFileSync(p, seed, "utf8");
+  install(mdPayload(dir, "## Rules\n\nOne.\n"), DATE, statePath);
+  install(mdPayload(dir, "## Rules\n\nTwo.\n"), DATE, statePath);
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), seed);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("F2: a record from before separators still restores a file that ended in one newline", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  const seed = "# Mine\n\nMy notes.\n";
+  writeFileSync(p, seed, "utf8");
+  install(mdPayload(dir, STUB), DATE, statePath);
+  writeFileSync(p, "# Mine\n\nMy notes.\n\n@./AGENTS.md\n", "utf8"); // the old insert's bytes
+  dropSeparator(statePath);
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), seed);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("F2: a file F1 already grew, under a record from before separators, comes back as it was", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  const seed = "# Mine\n\nMy notes.\n";
+  const R = "## Rules\n\nVerify.\n";
+  writeFileSync(p, seed, "utf8");
+  install(mdPayload(dir, R), DATE, statePath);
+  // What ef878d1's install and two updates leave behind.
+  writeFileSync(p, "# Mine\n\nMy notes.\n\n## Rules\n\nVerify.\n\n\n", "utf8");
+  dropSeparator(statePath);
+  install(mdPayload(dir, R), DATE, statePath); // one update on the fixed version
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), seed);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("F2: uninstall keeps the user's own newline when the user removed conduct's blank line", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, "A\n", "utf8");
+  install(mdPayload(dir, "B\n"), DATE, statePath);
+  writeFileSync(p, "A\nB\n", "utf8");
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), "A\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("F2: a CRLF file that ends in a blank line gets no extra line on insert", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, "A\r\n\r\n", "utf8");
+  install(mdPayload(dir, "B\n"), DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), "A\r\n\r\nB\n");
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), "A\r\n\r\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("F2: removing a region at the start of a file leaves no leading blank line", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  install(mdPayload(dir, "RA\n"), DATE, statePath);
+  writeFileSync(p, "RA\n\nMy notes.\n", "utf8"); // the user appends below our region
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), "My notes.\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("F2: an LF install converted to CRLF afterwards leaves no lone carriage return", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, "# Mine\nMy notes.\n", "utf8");
+  install(mdPayload(dir, STUB), DATE, statePath);
+  writeFileSync(p, readFileSync(p, "utf8").replace(/\r?\n/g, "\r\n"), "utf8"); // as git autocrlf would
+  uninstall(dir, "claude", {}, statePath);
+  const after = readFileSync(p, "utf8");
+  assert.ok(!/\r(?!\n)/.test(after), "no lone CR: " + JSON.stringify(after));
+  assert.equal(after, "# Mine\r\nMy notes.\r\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("F2: a CRLF file with no final line break gets a CRLF separator", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, "A\r\nB", "utf8");
+  install(mdPayload(dir, "C\n"), DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), "A\r\nB\r\n\r\nC\n");
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), "A\r\nB");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("F2: a record from before separators keeps a CRLF file's line endings", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  const seed = "# Mine\r\nMy notes.\r\n";
+  writeFileSync(p, seed, "utf8");
+  install(mdPayload(dir, STUB), DATE, statePath);
+  writeFileSync(p, "# Mine\r\nMy notes.\n\n@./AGENTS.md\n", "utf8"); // the old insert's bytes over a CRLF file
+  dropSeparator(statePath);
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), seed);
+  rmSync(dir, { recursive: true, force: true });
+});

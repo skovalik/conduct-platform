@@ -25,6 +25,11 @@ export interface OwnedRegion {
   // to tell "our own prior write" (replace in place) from "the user's edit"
   // (preserve and report). Absent on records from older installs: add-only.
   recordedJson?: Record<string, unknown>;
+  // markdown: the line breaks the insert put between the user's text and our
+  // region ("" when none were needed), so uninstall removes exactly those.
+  // Absent on records from older installs: uninstall then uses the join for
+  // records with no separator (see removeMarkdownRegion).
+  separator?: string;
   hash: string; // sha256 of the canonical owned content, for divergence detection
 }
 
