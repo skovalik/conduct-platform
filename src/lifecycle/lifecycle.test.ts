@@ -820,6 +820,72 @@ test("removeOwned reports an absent key as `absent` and leaves an unparseable fi
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("the removal step never deletes a key the prior record does not own", () => {
+  // The user already had conduct's exact serena entry: the install records it
+  // found. The caller then lists it for removal.
+  const seed = JSON.stringify({ mcpServers: { serena: SERVERS.serena } }, null, 2) + "\n";
+
+  // (a) The payload stops shipping serena.
+  {
+    const { dir, statePath } = tmp();
+    const mcp = join(dir, ".mcp.json");
+    writeFileSync(mcp, seed, "utf8");
+    install(mcpPayload(dir, ["recall", "serena"]), DATE, statePath);
+    const e = entryFor(statePath, mcp)!;
+    assert.deepEqual(e.region.keyPaths, ["mcpServers.recall"], "recall is conduct's");
+    assert.deepEqual(e.region.foundKeyPaths, ["mcpServers.serena"], "serena is found");
+    const onDisk = readFileSync(mcp, "utf8");
+    const r = install(
+      mcpPayload(dir, ["recall"], { removeOwned: [{ path: mcp, keyPaths: ["mcpServers.serena"] }] } as Partial<Payload>),
+      DATE,
+      statePath,
+    );
+    assert.deepEqual((r as { removed?: Removed }).removed, [{ path: mcp, key: "mcpServers.serena", outcome: "found" }]);
+    assert.equal(readFileSync(mcp, "utf8"), onDisk, "the file is unchanged");
+    const after = entryFor(statePath, mcp)!;
+    assert.deepEqual(after.region.keyPaths, ["mcpServers.recall"], "serena is still not owned");
+    assert.ok(!(after.region.foundKeyPaths ?? []).includes("mcpServers.serena"), "and leaves foundKeyPaths");
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // (b) The payload still ships serena: the lifecycle never relies on the
+  // caller listing only owned keys.
+  {
+    const { dir, statePath } = tmp();
+    const mcp = join(dir, ".mcp.json");
+    writeFileSync(mcp, seed, "utf8");
+    install(mcpPayload(dir, ["serena"]), DATE, statePath);
+    const r = install(
+      mcpPayload(dir, ["serena"], { removeOwned: [{ path: mcp, keyPaths: ["mcpServers.serena"] }] } as Partial<Payload>),
+      DATE,
+      statePath,
+    );
+    assert.deepEqual((r as { removed?: Removed }).removed, [{ path: mcp, key: "mcpServers.serena", outcome: "found" }]);
+    assert.equal(readFileSync(mcp, "utf8"), seed, "the file is unchanged");
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // (c) The user deleted the found entry before the update: nothing to keep.
+  {
+    const { dir, statePath } = tmp();
+    const mcp = join(dir, ".mcp.json");
+    writeFileSync(mcp, seed, "utf8");
+    install(mcpPayload(dir, ["recall", "serena"]), DATE, statePath);
+    const gone = JSON.parse(readFileSync(mcp, "utf8"));
+    delete gone.mcpServers.serena;
+    writeFileSync(mcp, JSON.stringify(gone, null, 2) + "\n", "utf8");
+    const onDisk = readFileSync(mcp, "utf8");
+    const r = install(
+      mcpPayload(dir, ["recall"], { removeOwned: [{ path: mcp, keyPaths: ["mcpServers.serena"] }] } as Partial<Payload>),
+      DATE,
+      statePath,
+    );
+    assert.deepEqual((r as { removed?: Removed }).removed, [{ path: mcp, key: "mcpServers.serena", outcome: "absent" }]);
+    assert.equal(readFileSync(mcp, "utf8"), onDisk, "the file is unchanged");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---------- F1 and F2: markdown round trips (the smoke test's F1 and F2) ----------
 
 const STUB = "@./AGENTS.md\n";

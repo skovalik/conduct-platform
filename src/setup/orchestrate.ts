@@ -24,6 +24,7 @@ import {
   copyFileSync,
   chmodSync,
   rmSync,
+  rmdirSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, dirname } from "node:path";
@@ -436,16 +437,17 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
     );
 
     // 2a. enterprise removal (Decision 6): every MCP server key the prior
-    // record owned whose server is blocked NOW (by the gated set, or by the
-    // current cleared list) is listed for removal. The lifecycle removes it if
-    // its value is unchanged. Paths are copied from the record, never rebuilt
-    // (record paths use backslashes on Windows).
+    // record owned or found whose server is blocked NOW (by the gated set, or
+    // by the current cleared list) is listed for removal. The lifecycle removes
+    // an owned key if its value is unchanged, and never a found one (outcome
+    // "found"). Paths are copied from the record, never rebuilt (record paths
+    // use backslashes on Windows).
     let removeOwned: Payload["removeOwned"];
     if (profile === "enterprise" && priorRec) {
       const blockedNow = new Set([...eff.blocked, ...doctorBlockedServers(dest)]);
       for (const a of priorRec.artifacts) {
         if (a.format !== "json" && a.format !== "toml") continue;
-        const keys = (a.region.keyPaths ?? []).filter((k) => {
+        const keys = [...(a.region.keyPaths ?? []), ...(a.region.foundKeyPaths ?? [])].filter((k) => {
           const name = mcpServerName(k);
           return name !== undefined && blockedNow.has(name);
         });
@@ -573,7 +575,7 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
         const launcherDir = join(dest, ".conduct-platform", "hooks");
         mkdirSync(launcherDir, { recursive: true });
         let copied = 0;
-        for (const f of ["run-hook.cmd", "session-start"]) {
+        for (const f of LAUNCHER_FILES) {
           const src = join(pkg, "payload", "hooks", f);
           if (existsSync(src)) {
             copyFileSync(src, join(launcherDir, f));
@@ -690,6 +692,10 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
       if (x.outcome === "removed") notes.push(`enterprise: ${name} is not cleared; removed from ${x.path}`);
       else if (x.outcome === "left") {
         notes.push(`enterprise: ${name} is not cleared; you changed its entry in ${x.path}, so it stays; remove it`);
+      } else if (x.outcome === "found") {
+        notes.push(
+          `enterprise: ${name} is not cleared; its entry in ${x.path} was there before conduct installed, so it stays; remove it`,
+        );
       } else if (x.outcome === "unparseable") {
         notes.push(`conflict: ${x.path} could not be parsed; ${name} was not removed`);
       }
@@ -761,6 +767,7 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
       handshakeOnly: Object.keys(eff.servers), // start only what was accepted and wired
     });
     if (!verify.allPass) {
+      const ownLauncher = launcherRefOf(op.record?.artifacts ?? []);
       const rb = lifecycleUninstall(
         dest,
         input.harness,
@@ -768,8 +775,11 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
         input.statePath,
         input.lifecycleTestHooks,
       );
-      notes.push("verification gate failed; rolled back the install (nothing verified left behind).");
+      notes.push("verification gate failed; rolled back the install.");
       notes.push(...rb.notes);
+      // The launcher was copied before the lifecycle ran: release it as the
+      // uninstall verb does, so a rolled-back install leaves none behind.
+      notes.push(...launcherReleaseNotes(dest, input.statePath, ownLauncher));
     }
 
     // Enterprise: scaffold the cleared-tools file once, on a successful
@@ -829,6 +839,115 @@ function gatedPaths(artifacts: Artifact[]): string[] {
     .map((a) => a.path);
 }
 
+// The hook launcher: one copy per root in <root>/.conduct-platform/hooks,
+// shared by every hook install in that folder.
+const LAUNCHER_FILES = ["run-hook.cmd", "session-start"] as const;
+
+// One install's reference to the launcher: the SessionStart command it
+// recorded, and the settings file that command went into.
+interface LauncherRef {
+  cmd: string;
+  cfgPath: string;
+}
+
+function launcherRefOf(artifacts: Artifact[]): LauncherRef | undefined {
+  let cmd: string | undefined;
+  let cfgPath: string | undefined;
+  for (const a of artifacts) {
+    const hooks = (a.region.recordedJson as { hooks?: { SessionStart?: unknown } } | undefined)
+      ?.hooks?.SessionStart;
+    if (Array.isArray(hooks)) {
+      const first = hooks[0] as { command?: string; hooks?: Array<{ command?: string }> } | undefined;
+      cmd = sessionStartCommand(first);
+      cfgPath = a.path;
+    }
+  }
+  return cmd && cfgPath ? { cmd, cfgPath } : undefined;
+}
+
+// Whether the recorded command is still in that settings file on disk.
+// Structural check, not substring: the on-disk JSON escapes backslashes, so a
+// raw Windows launcher path never matches the file text. An unreadable or
+// unparseable file (a standing conflict) may still hold the entry.
+function launcherWiring(ref: LauncherRef): "wired" | "gone" | "unreadable" {
+  if (!existsSync(ref.cfgPath)) return "gone";
+  try {
+    const parsed = JSON.parse(readFileSync(ref.cfgPath, "utf8")) as {
+      hooks?: { SessionStart?: Array<{ command?: string; hooks?: Array<{ command?: string }> }> };
+    };
+    const entries = parsed.hooks?.SessionStart;
+    return Array.isArray(entries) && entries.some((e) => sessionStartCommand(e) === ref.cmd) ? "wired" : "gone";
+  } catch {
+    return "unreadable";
+  }
+}
+
+// Release the shared launcher after an install left this root (its uninstall,
+// or a gate-fail rollback), reading the state that run wrote. The launcher
+// stays while any install still recorded at this root has its SessionStart
+// entry in its settings file (an unreadable file keeps it too); otherwise
+// <root>/.conduct-platform/hooks goes, and <root>/.conduct-platform with it
+// when nothing else is left there (the enterprise cleared-tools.json keeps
+// it, by design). A corrupt state cannot say who uses the launcher: it stays.
+export function releaseLauncher(root: string, statePath: string | undefined): { removed: boolean; keptFor: string[] } {
+  const { state, corrupt } = readState(statePath);
+  if (corrupt) return { removed: false, keptFor: [] };
+  const keptFor: string[] = [];
+  for (const rec of state.installs) {
+    if (rec.root !== root || keptFor.includes(rec.harness)) continue;
+    const ref = launcherRefOf(rec.artifacts);
+    if (ref && launcherWiring(ref) !== "gone") keptFor.push(rec.harness);
+  }
+  if (keptFor.length > 0) return { removed: false, keptFor };
+  const base = join(root, ".conduct-platform");
+  const hooksDir = join(base, "hooks");
+  const existed = existsSync(hooksDir);
+  try {
+    rmSync(hooksDir, { recursive: true, force: true });
+  } catch {
+    // nothing to remove
+  }
+  try {
+    if (existsSync(base) && readdirSync(base).length === 0) rmdirSync(base);
+  } catch {
+    // not empty, or not removable: it stays
+  }
+  return { removed: existed && !existsSync(hooksDir), keptFor };
+}
+
+// The launcher notes after an install left: the leaving install's own entry
+// first (still in its settings file: the launcher stays, today's note), then
+// the release rule for every install still recorded at this root.
+function launcherReleaseNotes(root: string, statePath: string | undefined, own: LauncherRef | undefined): string[] {
+  if (own && launcherWiring(own) !== "gone") {
+    return [
+      "hook launcher kept: a SessionStart entry still references it in your settings file; remove the entry, then delete .conduct-platform/hooks",
+    ];
+  }
+  const r = releaseLauncher(root, statePath);
+  if (r.keptFor.length > 0) {
+    return [`hook launcher kept: the ${r.keptFor.join(", ")} install(s) in this folder still use it`];
+  }
+  return [];
+}
+
+// doctor: an install whose SessionStart entry is still in its settings file
+// runs the launcher at every session start, so both launcher files must be
+// there. Applies only when the entry is found in the parsed file.
+function launcherPresentCheck(root: string, artifacts: Artifact[]): { name: string; pass: boolean; detail: string } | undefined {
+  const ref = launcherRefOf(artifacts);
+  if (!ref || launcherWiring(ref) !== "wired") return undefined;
+  const missing = LAUNCHER_FILES.filter((f) => !existsSync(join(root, ".conduct-platform", "hooks", f)));
+  return {
+    name: "hook-launcher-present",
+    pass: missing.length === 0,
+    detail:
+      missing.length === 0
+        ? ".conduct-platform/hooks holds the launcher your SessionStart entry runs"
+        : `your SessionStart entry runs the launcher, but .conduct-platform/hooks is missing ${missing.join(", ")}; run update with hook: true to restore it`,
+  };
+}
+
 // doctor: re-run the verification gate (including MCP handshakes) against an
 // existing install's recorded artifacts, any time, changing nothing. This is the
 // post-install repair loop the first user lacked: dead wiring shows up in one
@@ -869,6 +988,12 @@ export function runDoctor(input: SetupInput): SetupReport {
   if (relied.applies) {
     verify.checks.push({ name: "relied-on-content-present", pass: relied.pass, detail: relied.detail });
     verify.allPass = verify.allPass && relied.pass;
+  }
+  // The launcher a wired hook runs (the files the gate reads never include it).
+  const launcher = launcherPresentCheck(input.root, rec.artifacts);
+  if (launcher) {
+    verify.checks.push(launcher);
+    verify.allPass = verify.allPass && launcher.pass;
   }
   notes.push(
     `doctor: ${verify.allPass ? "all checks pass" : "issues found"} across ${files.length} recorded artifact(s); nothing was changed`,
@@ -1005,18 +1130,7 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
       // Read-back guard for the launcher: remember the recorded launcher
       // command BEFORE the uninstall (the record may be gone after), so we can
       // check whether the SessionStart entry actually left the settings file.
-      const preRec = findInstall(pre.state, input.root, input.harness);
-      let launcherCmd: string | undefined;
-      let hookCfgPath: string | undefined;
-      for (const a of preRec?.artifacts ?? []) {
-        const hooks = (a.region.recordedJson as { hooks?: { SessionStart?: unknown } } | undefined)
-          ?.hooks?.SessionStart;
-        if (Array.isArray(hooks)) {
-          const first = hooks[0] as { command?: string; hooks?: Array<{ command?: string }> } | undefined;
-          launcherCmd = sessionStartCommand(first);
-          hookCfgPath = a.path;
-        }
-      }
+      const ownLauncher = launcherRefOf(findInstall(pre.state, input.root, input.harness)?.artifacts ?? []);
       const op = lifecycleUninstall(
         input.root,
         input.harness,
@@ -1024,38 +1138,7 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
         input.statePath,
         input.lifecycleTestHooks,
       );
-      // Delete the conduct-owned launcher ONLY when the hook entry actually
-      // left the settings file: a preserved or conflicted SessionStart that
-      // still references the launcher must keep it, or every session start
-      // errors on a dead command (the config file is one the harness READS).
-      let launcherStays = false;
-      if (launcherCmd && hookCfgPath && existsSync(hookCfgPath)) {
-        try {
-          // Structural check, not substring: the on-disk JSON escapes
-          // backslashes, so a raw Windows launcher path never matches the
-          // file text. Unparseable (a standing conflict) keeps the launcher:
-          // the entry may still be in there.
-          const parsed = JSON.parse(readFileSync(hookCfgPath, "utf8")) as {
-            hooks?: { SessionStart?: Array<{ command?: string; hooks?: Array<{ command?: string }> }> };
-          };
-          launcherStays = (parsed.hooks?.SessionStart ?? []).some(
-            (e) => sessionStartCommand(e) === launcherCmd,
-          );
-        } catch {
-          launcherStays = true; // unreadable or unparseable: keep the launcher
-        }
-      }
-      if (launcherStays) {
-        op.notes.push(
-          "hook launcher kept: a SessionStart entry still references it in your settings file; remove the entry, then delete .conduct-platform/hooks",
-        );
-      } else {
-        try {
-          rmSync(join(input.root, ".conduct-platform", "hooks"), { recursive: true, force: true });
-        } catch {
-          // nothing to remove
-        }
-      }
+      op.notes.push(...launcherReleaseNotes(input.root, input.statePath, ownLauncher));
       return {
         verb,
         op,

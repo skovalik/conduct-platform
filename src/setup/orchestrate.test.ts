@@ -1114,6 +1114,82 @@ test("enterprise: an update removes the entry conduct wired for a server that is
   }
 });
 
+test("enterprise: a blocked server entry found in place stays, with a note", () => {
+  const base = (dest: string) => ({
+    root: dest, scope: "project" as const, harness: "codex", tokenMap: ENTERPRISE_TOKENS,
+    tiers: ["core" as const], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath: join(dest, "_state.json"), emitRunner: FAIL_RUNNER, verifyMcp: false,
+    profile: "enterprise" as const,
+  });
+  // Conduct's exact serena entry, from an install into a folder of its own.
+  const ref = destDir();
+  writeCleared(ref, ["serena"]);
+  const ri = runSetup({ ...base(ref), acceptedTools: ["serena"] });
+  assert.ok(ri.verify?.allPass, "reference install green: " + JSON.stringify(ri.verify?.checks));
+  const entry = readFileSync(join(ref, ".codex", "config.toml"), "utf8");
+  rmSync(ref, { recursive: true, force: true });
+
+  // The user already has that entry; the install records it found.
+  const dest = destDir();
+  const toml = join(dest, ".codex", "config.toml");
+  const statePath = join(dest, "_state.json");
+  mkdirSync(dirname(toml), { recursive: true });
+  writeFileSync(toml, entry, "utf8");
+  writeCleared(dest, ["serena"]);
+  const i = runSetup({ ...base(dest), acceptedTools: ["serena"] });
+  assert.ok(i.verify?.allPass, "install green: " + JSON.stringify(i.verify?.checks));
+  const before = readState(statePath).state.installs.find((x) => x.root === dest)!.artifacts.find((a) => a.path === toml)!;
+  assert.deepEqual(before.region.keyPaths, [], "nothing owned");
+  assert.deepEqual(before.region.foundKeyPaths, ["mcp_servers.serena"], "serena recorded found");
+
+  // The org revokes serena; the update leaves the user's entry.
+  writeCleared(dest, []);
+  const u = runVerb("update", base(dest));
+  assert.deepEqual(u.errors, [], "no refusal");
+  assert.equal(readFileSync(toml, "utf8"), entry, "the user's entry stays, byte for byte");
+  assert.deepEqual(
+    (u.op?.removed ?? []).filter((x) => x.key === "mcp_servers.serena").map((x) => x.outcome),
+    ["found"],
+    "the outcome for serena: " + JSON.stringify(u.op?.removed),
+  );
+  assert.ok(
+    u.notes.includes(
+      `enterprise: serena is not cleared; its entry in ${toml} was there before conduct installed, so it stays; remove it`,
+    ),
+    "the note: " + JSON.stringify(u.notes),
+  );
+  assert.ok(u.notes.some((n) => /was there before conduct installed/.test(n)), JSON.stringify(u.notes));
+  assert.ok(!u.notes.some((n) => /serena is not cleared; removed from/.test(n)), "never reported removed");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("enterprise: an entry conduct wrote is still removed when the org revokes it", () => {
+  const base = (dest: string) => ({
+    root: dest, scope: "project" as const, harness: "codex", tokenMap: ENTERPRISE_TOKENS,
+    tiers: ["core" as const], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath: join(dest, "_state.json"), emitRunner: FAIL_RUNNER, verifyMcp: false,
+    profile: "enterprise" as const,
+  });
+  const dest = destDir();
+  const toml = join(dest, ".codex", "config.toml");
+  writeCleared(dest, ["serena"]);
+  const i = runSetup({ ...base(dest), acceptedTools: ["serena"] });
+  assert.ok(i.verify?.allPass, "install green: " + JSON.stringify(i.verify?.checks));
+  const rec = readState(join(dest, "_state.json")).state.installs.find((x) => x.root === dest)!;
+  assert.deepEqual(rec.artifacts.find((a) => a.path === toml)!.region.keyPaths, ["mcp_servers.serena"], "conduct wrote it");
+  writeCleared(dest, []);
+  const u = runVerb("update", base(dest));
+  assert.deepEqual(u.errors, [], "no refusal");
+  assert.ok(!existsSync(toml), "the entry conduct wrote is gone, with the file it created");
+  assert.deepEqual(
+    (u.op?.removed ?? []).filter((x) => x.key === "mcp_servers.serena").map((x) => x.outcome),
+    ["removed"],
+  );
+  assert.ok(u.notes.includes(`enterprise: serena is not cleared; removed from ${toml}`), JSON.stringify(u.notes));
+  assert.ok(!u.notes.some((n) => /was there before conduct installed/.test(n)), JSON.stringify(u.notes));
+  rmSync(dest, { recursive: true, force: true });
+});
+
 test("an upgrade names an unaccepted server, never starts it, and uninstall removes it", () => {
   const pkg = bogusPackageRoot();
   const dest = destDir();
@@ -1877,4 +1953,84 @@ test("adopt after a lost state, two harnesses sharing AGENTS.md: one banner, bot
     rmSync(dest, { recursive: true, force: true });
     rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+// --- one release rule for the hook launcher (ownership model, Task 6) ---
+
+function launcherBase(dest: string, statePath: string, harness: string, extra: Record<string, unknown> = {}) {
+  return sharedBase(dest, harness, { statePath, hook: true, ...extra });
+}
+
+test("a rolled-back install leaves no launcher behind", () => {
+  const dest = destDir();
+  const stateDir = mkdtempSync(join(tmpdir(), "cp-state-"));
+  const statePath = join(stateDir, "_state.json");
+  const tokens: Record<string, string> = { ...TOKENS };
+  delete tokens.TASK_TRACKER; // leaves {{TASK_TRACKER}} unfilled: the gate fails
+  const r = runSetup(launcherBase(dest, statePath, "claude", { tokenMap: tokens }));
+  assert.equal(r.verify?.allPass, false, "the gate fails: " + JSON.stringify(r.verify?.checks.filter((c) => !c.pass)));
+  assert.ok(!existsSync(join(dest, ".conduct-platform")), "no .conduct-platform under the root: " + JSON.stringify(filesUnder(dest)));
+  assert.ok(
+    r.notes.includes("verification gate failed; rolled back the install."),
+    "the gate-fail note: " + JSON.stringify(r.notes.filter((n) => /verification gate/.test(n))),
+  );
+  rmSync(dest, { recursive: true, force: true });
+  rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("uninstalling one hook harness keeps the launcher another install uses", () => {
+  const dest = destDir();
+  const stateDir = mkdtempSync(join(tmpdir(), "cp-state-"));
+  const statePath = join(stateDir, "_state.json");
+  const hooksDir = join(dest, ".conduct-platform", "hooks");
+  runSetup(launcherBase(dest, statePath, "claude"));
+  runSetup(launcherBase(dest, statePath, "gemini"));
+  const u1 = runVerb("uninstall", launcherBase(dest, statePath, "claude"));
+  assert.ok(existsSync(join(hooksDir, "run-hook.cmd")), "run-hook.cmd stays for gemini");
+  assert.ok(existsSync(join(hooksDir, "session-start")), "session-start stays for gemini");
+  assert.ok(
+    u1.notes.includes("hook launcher kept: the gemini install(s) in this folder still use it"),
+    "the note names gemini: " + JSON.stringify(u1.notes.filter((n) => /launcher/.test(n))),
+  );
+  runVerb("uninstall", launcherBase(dest, statePath, "gemini"));
+  assert.ok(!existsSync(join(dest, ".conduct-platform")), "the launcher folder is gone: " + JSON.stringify(filesUnder(dest)));
+  rmSync(dest, { recursive: true, force: true });
+  rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("a rollback keeps a launcher another install uses", () => {
+  // Guard: passes before the release rule (the gate-fail branch never touched
+  // the launcher); fails against a release that ignores other installs.
+  const dest = destDir();
+  const stateDir = mkdtempSync(join(tmpdir(), "cp-state-"));
+  const statePath = join(stateDir, "_state.json");
+  const hooksDir = join(dest, ".conduct-platform", "hooks");
+  const g = runSetup(launcherBase(dest, statePath, "gemini"));
+  assert.ok(g.verify?.allPass, "gemini installs: " + JSON.stringify(g.verify?.checks.filter((c) => !c.pass)));
+  const tokens: Record<string, string> = { ...TOKENS };
+  delete tokens.TASK_TRACKER;
+  const r = runSetup(launcherBase(dest, statePath, "claude", { tokenMap: tokens }));
+  assert.equal(r.verify?.allPass, false, "the claude gate fails");
+  assert.ok(existsSync(join(hooksDir, "run-hook.cmd")), "run-hook.cmd stays for gemini");
+  assert.ok(existsSync(join(hooksDir, "session-start")), "session-start stays for gemini");
+  rmSync(dest, { recursive: true, force: true });
+  rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("doctor flags a missing launcher for a wired hook", () => {
+  const dest = destDir();
+  const stateDir = mkdtempSync(join(tmpdir(), "cp-state-"));
+  const statePath = join(stateDir, "_state.json");
+  const base = launcherBase(dest, statePath, "claude"); // acceptedTools: [] (doctor starts nothing)
+  const r = runSetup(base);
+  assert.ok(r.verify?.allPass, "installs: " + JSON.stringify(r.verify?.checks.filter((c) => !c.pass)));
+  rmSync(join(dest, ".conduct-platform", "hooks", "session-start"));
+  const doc = runVerb("doctor", base);
+  const check = doc.verify?.checks.find((c) => c.name === "hook-launcher-present");
+  assert.ok(check, "the check runs: " + JSON.stringify(doc.verify?.checks.map((c) => c.name)));
+  assert.equal(check.pass, false, "it fails: " + check.detail);
+  assert.ok(/session-start/.test(check.detail), "it names the missing file: " + check.detail);
+  assert.equal(exitCodeFor(doc), 1, "exit 1");
+  rmSync(dest, { recursive: true, force: true });
+  rmSync(stateDir, { recursive: true, force: true });
 });

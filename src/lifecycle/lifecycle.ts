@@ -92,10 +92,12 @@ export interface Payload {
   // The accepted tool set the orchestrator resolved. Undefined keeps the prior
   // record's set (or none), so an unknown set never turns into "declined".
   acceptedTools?: string[];
-  // Owned keys to take out after every artifact is processed and before the
-  // commit point (the enterprise removal for servers the org blocks now). Each
-  // key is judged against the PRIOR record's recorded value, whether or not
-  // its file is still in the payload. `path` is copied from the prior record.
+  // Keys to take out after every artifact is processed and before the commit
+  // point (the enterprise removal for servers the org blocks now). Each key is
+  // judged against the PRIOR record, whether or not its file is still in the
+  // payload: only a key it owns (keyPaths) whose value equals the recorded one
+  // is removed; any other listed key stays ("found" or "left"). `path` is
+  // copied from the prior record.
   removeOwned?: Array<{ path: string; keyPaths: string[] }>;
   // Paths (root-relative or absolute) whose unconfirmed entry the user keeps as
   // their own copy of conduct's text: the entry owns nothing, its conflict
@@ -117,7 +119,9 @@ export interface Payload {
 
 export type { LifecycleTestHooks } from "./pending.ts";
 
-export type RemovalOutcome = "removed" | "absent" | "left" | "unparseable";
+// "found": the prior record does not own the key (content found in place, or
+// any key the caller lists that conduct never wrote); it is never removed.
+export type RemovalOutcome = "removed" | "absent" | "left" | "unparseable" | "found";
 
 export interface OpResult {
   record?: InstallRecord;
@@ -1351,11 +1355,16 @@ export function install(
       },
     };
     let changed = false;
+    // Only a key the prior record owns can be removed. recordedJson holds found
+    // keys too, so an equal value alone never proves conduct wrote it.
+    const priorOwned = new Set(priorArt.region.keyPaths ?? []);
     for (const key of ro.keyPaths) {
       const onDisk = valueAtPath(base, key);
       let outcome: RemovalOutcome;
       if (onDisk === undefined) {
         outcome = "absent";
+      } else if (!priorOwned.has(key)) {
+        outcome = "found"; // the user's before the install: it stays
       } else if (priorRecorded && JSON.stringify(onDisk) === JSON.stringify(valueAtPath(priorRecorded, key))) {
         deletePath(base, key.split("."));
         changed = true;
@@ -1364,6 +1373,11 @@ export function install(
         outcome = "left"; // the user changed it: it stays, and is not ours
       }
       next.region.keyPaths = (next.region.keyPaths ?? []).filter((k) => k !== key);
+      // A blocked server's entry is not one this install relies on any more,
+      // so a found key leaves foundKeyPaths too.
+      const found = (next.region.foundKeyPaths ?? []).filter((k) => k !== key);
+      if (found.length > 0) next.region.foundKeyPaths = found;
+      else delete next.region.foundKeyPaths;
       if (next.region.recordedJson) deletePath(next.region.recordedJson, key.split("."));
       removed.push({ path: ro.path, key, outcome });
     }
