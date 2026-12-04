@@ -44,6 +44,8 @@ import {
   upsertInstall,
   removeInstall,
   corruptStateMessage,
+  sameRoot,
+  samePath,
 } from "./install-state.ts";
 import { collisionState } from "./collision.ts";
 import { upsertMarkdownRegion, removeMarkdownRegion } from "./merge/markdown.ts";
@@ -235,8 +237,8 @@ export function ownersAt(
 ): Array<{ harness: string; artifact: Artifact }> {
   const out: Array<{ harness: string; artifact: Artifact }> = [];
   for (const i of state.installs) {
-    if (i.root !== root || i.harness === harness) continue;
-    const a = i.artifacts.find((x) => x.path === path);
+    if (!sameRoot(i.root, root) || i.harness === harness) continue;
+    const a = i.artifacts.find((x) => samePath(x.path, path));
     if (a && ownsContent(a)) out.push({ harness: i.harness, artifact: a });
   }
   return out;
@@ -344,7 +346,9 @@ export function install(
     id: prior?.id ?? randomUUID(),
     scope: payload.scope,
     harness: payload.harness,
-    root: payload.root,
+    // A prior record found under another spelling of this root keeps its
+    // stored root (sameRoot): it is never rewritten.
+    root: prior?.root ?? payload.root,
     formatVersion: payload.formatVersion,
     tokenMap: payload.tokenMap,
     committedAt,
@@ -491,9 +495,9 @@ export function install(
           const recorded = priorArt.region.recordedText ?? "";
           const createdElsewhere = state.installs.some(
             (i) =>
-              i.root === payload.root &&
+              sameRoot(i.root, payload.root) &&
               i.harness !== payload.harness &&
-              i.artifacts.some((a) => a.path === pa.path && a.created === true),
+              i.artifacts.some((a) => samePath(a.path, pa.path) && a.created === true),
           );
           let rm =
             recorded === "" || createdElsewhere
@@ -861,8 +865,8 @@ export function install(
       // written for it, and the record lists it in foundKeyPaths.
       const onDiskBefore = parseConfig(pa.format, existing) ?? {};
       const otherEntries = state.installs
-        .filter((i) => i.root === payload.root && i.harness !== payload.harness)
-        .map((i) => i.artifacts.find((a) => a.path === pa.path))
+        .filter((i) => sameRoot(i.root, payload.root) && i.harness !== payload.harness)
+        .map((i) => i.artifacts.find((a) => samePath(a.path, pa.path)))
         .filter((a): a is Artifact => a !== undefined);
       const ownedElsewhere = (pa.jsonKeyPaths ?? []).filter(
         (k) =>
@@ -1488,6 +1492,20 @@ function handedNote(path: string, harness: string): string {
   return `handed ${path} to the ${harness} install, which uses the same content; its uninstall removes it`;
 }
 
+// Another install also owns this entry's content (two records from before the
+// one-owner rules): the entry leaves, and the content stays for that install.
+function alsoOwnsNote(path: string, harness: string): string {
+  return `left ${path}: the ${harness} install also owns this content; its uninstall removes it`;
+}
+
+// When an entry that created its file leaves to a co-owner that did not, the
+// co-owner takes `created`, so its uninstall removes the file it ends with.
+function createdTo(a: Artifact, co: HandOver): HandOver[] {
+  return a.created === true && co.artifact.created !== true
+    ? [{ harness: co.harness, artifact: { ...co.artifact, created: true } }]
+    : [];
+}
+
 // This entry leaves the record and each receiver's converted entry replaces
 // its own, in memory; the caller writes the state once for all of it.
 function handOver(state: InstallState, root: string, rec: InstallRecord, a: Artifact, others: HandOver[]): void {
@@ -1522,8 +1540,8 @@ function markdownReceiver(
   if (own === "" || !existing.includes(own)) return undefined;
   const relying: Array<{ harness: string; entry: Artifact; text: string }> = [];
   for (const i of state.installs) {
-    if (i.root !== root || i.harness === harness) continue;
-    const e = i.artifacts.find((x) => x.path === a.path);
+    if (!sameRoot(i.root, root) || i.harness === harness) continue;
+    const e = i.artifacts.find((x) => samePath(x.path, a.path));
     const t = e && isFound(e) ? e.region.foundText ?? "" : "";
     if (e && t !== "" && own.includes(t)) relying.push({ harness: i.harness, entry: e, text: t });
   }
@@ -1562,8 +1580,8 @@ function configReceivers(
   const byHarness = new Map<string, { entry: Artifact; keys: string[] }>();
   for (const k of owned) {
     for (const i of state.installs) {
-      if (i.root !== root || i.harness === harness) continue;
-      const e = i.artifacts.find((x) => x.path === a.path);
+      if (!sameRoot(i.root, root) || i.harness === harness) continue;
+      const e = i.artifacts.find((x) => samePath(x.path, a.path));
       const theirs = e?.region.recordedJson;
       if (!e || !theirs || !(e.region.foundKeyPaths ?? []).includes(k)) continue;
       if (!objectHolds(theirs, ours, [k]) || !objectHolds(ours, theirs, [k])) continue;
@@ -1726,6 +1744,23 @@ export function uninstall(
       notes.push(`kept ${a.path}: its content was there before the install`);
       continue;
     }
+    // Two installs from before the one-owner rules can both own equal text at
+    // one path. When another install at this root owns this entry's text, the
+    // entry leaves and nothing is written: the other install keeps owning it
+    // (and takes `created`, so the last one out still removes the file).
+    if (a.format === "markdown" && !a.seed && !a.kept) {
+      const own = a.region.recordedText ?? "";
+      const co =
+        own !== "" && existing.includes(own)
+          ? ownersAt(state, root, harness, a.path).find((o) => (o.artifact.region.recordedText ?? "") === own)
+          : undefined;
+      if (co) {
+        handOver(state, root, rec, a, createdTo(a, co));
+        writeState(state, statePath);
+        notes.push(alsoOwnsNote(a.path, co.harness));
+        continue;
+      }
+    }
     // The hand-over (shared files): before this install removes text it owns,
     // another install at this root that relies on it (found) takes it over,
     // so the last install that uses shared content is the one that removes it.
@@ -1845,24 +1880,48 @@ export function uninstall(
       }
       finish(r.merged, "region");
     } else if (a.format === "json" || a.format === "toml") {
-      const owned = a.region.keyPaths ?? [];
+      const allOwned = a.region.keyPaths ?? [];
       const elements = a.region.elements ?? [];
       // Owning nothing (every key collided at install, and no element is
       // owned): never rewrite the user's file just to remove nothing;
       // re-serializing clobbers their formatting (and TOML comments).
-      if (owned.length === 0 && !elements.some(ownsElement)) {
+      if (allOwned.length === 0 && !elements.some(ownsElement)) {
         notes.push(`owned nothing in ${a.path}; file untouched`);
         continue;
       }
       // A record predating recorded values cannot attribute what is ours:
       // deleting owned paths blindly was exactly the delete-user-data bug.
       // Keep, flag, and name the repair path.
-      if (owned.length > 0 && !a.region.recordedJson) {
+      if (allOwned.length > 0 && !a.region.recordedJson) {
         conflicts.push(a.path);
         notes.push(
           `conflict: ${a.path} cannot attribute owned values (record predates recorded values); run update first, then uninstall`,
         );
         keepRetained(a);
+        continue;
+      }
+      // Two installs from before the one-owner rules, per key (the markdown
+      // rule above): a key another install at this root owns with an equal
+      // recorded value stays in the file for that install, and leaves this
+      // entry; only the rest are this uninstall's to remove.
+      const ours = a.region.recordedJson ?? {};
+      const coOwners = ownersAt(state, root, harness, a.path);
+      const coOwnerOf = (k: string): HandOver | undefined =>
+        coOwners.find(
+          (o) =>
+            (o.artifact.region.keyPaths ?? []).includes(k) &&
+            !!o.artifact.region.recordedJson &&
+            objectHolds(o.artifact.region.recordedJson, ours, [k]) &&
+            objectHolds(ours, o.artifact.region.recordedJson, [k]),
+        );
+      const coOwned = allOwned.filter((k) => coOwnerOf(k) !== undefined);
+      const owned = allOwned.filter((k) => !coOwned.includes(k));
+      const firstCo = coOwned.length > 0 ? coOwnerOf(coOwned[0]!) : undefined;
+      const left = [...new Set(coOwned.map((k) => coOwnerOf(k)!.harness))].map((h) => alsoOwnsNote(a.path, h));
+      if (firstCo && owned.length === 0 && !elements.some(ownsElement)) {
+        handOver(state, root, rec, a, createdTo(a, firstCo));
+        writeState(state, statePath);
+        notes.push(...left);
         continue;
       }
       // Divergence is checked over owned keys only: elements cannot diverge.
@@ -1897,7 +1956,9 @@ export function uninstall(
       // install in state order; only the rest come out.
       const receivers = configReceivers(state, root, harness, a, owned);
       const handedKeys = new Set(receivers.flatMap((x) => x.keys));
-      const others: HandOver[] = receivers.map((x) => ({ harness: x.harness, artifact: x.converted }));
+      // A receiver takes `created` with its keys; without one, a co-owner does.
+      const handedTo: HandOver[] = receivers.map((x) => ({ harness: x.harness, artifact: x.converted }));
+      const others: HandOver[] = handedTo.length === 0 && firstCo ? createdTo(a, firstCo) : handedTo;
       const snapshot = JSON.stringify(base);
       for (const k of owned) if (!handedKeys.has(k)) deletePath(base, k.split("."));
       const afterKeys = JSON.stringify(base);
@@ -1906,10 +1967,10 @@ export function uninstall(
       const afterAll = JSON.stringify(base);
       const handed = receivers.map((x) => handedNote(a.path, x.harness));
       if (afterAll === snapshot) {
-        if (others.length > 0) {
+        if (others.length > 0 || left.length > 0) {
           handOver(state, root, rec, a, others);
           writeState(state, statePath);
-          notes.push(...handed);
+          notes.push(...handed, ...left);
         } else {
           notes.push(`nothing of ours present in ${a.path}; file untouched`);
         }
@@ -1922,7 +1983,7 @@ export function uninstall(
         keysOut && rulesOut ? "keys and rules" : rulesOut ? "rules" : "keys",
         others,
       );
-      notes.push(...handed);
+      notes.push(...handed, ...left);
     }
   }
 

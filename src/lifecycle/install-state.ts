@@ -12,7 +12,7 @@ import {
   renameSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join, dirname } from "node:path";
+import { join, dirname, resolve } from "node:path";
 import { sha256 } from "./hash.ts";
 import type { InstallState, InstallRecord } from "./types.ts";
 
@@ -103,17 +103,37 @@ export function writeState(state: InstallState, path: string = statePath()): voi
   renameSync(tmp, path);
 }
 
+// Two install roots name one folder: both are resolved, any trailing
+// separator is stripped, and on win32 the compare ignores case (a drive letter
+// or a folder typed in another case). Every comparison of install roots goes
+// through here; stored roots are never rewritten.
+export function sameRoot(a: string, b: string): boolean {
+  return pathKey(a) === pathKey(b);
+}
+
+// Two artifact paths recorded by different installs name one file, under the
+// same normalization as sameRoot. Every comparison of one install's artifact
+// path with another install's goes through here.
+export function samePath(a: string, b: string): boolean {
+  return pathKey(a) === pathKey(b);
+}
+
+function pathKey(p: string): string {
+  const r = resolve(p).replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? r.toLowerCase() : r;
+}
+
 export function findInstall(
   state: InstallState,
   root: string,
   harness: string,
 ): InstallRecord | undefined {
-  return state.installs.find((i) => i.root === root && i.harness === harness);
+  return state.installs.find((i) => sameRoot(i.root, root) && i.harness === harness);
 }
 
 export function upsertInstall(state: InstallState, rec: InstallRecord): void {
   const idx = state.installs.findIndex(
-    (i) => i.root === rec.root && i.harness === rec.harness,
+    (i) => sameRoot(i.root, rec.root) && i.harness === rec.harness,
   );
   if (idx >= 0) state.installs[idx] = rec;
   else state.installs.push(rec);
@@ -125,6 +145,6 @@ export function removeInstall(
   harness: string,
 ): void {
   state.installs = state.installs.filter(
-    (i) => !(i.root === root && i.harness === harness),
+    (i) => !(sameRoot(i.root, root) && i.harness === harness),
   );
 }

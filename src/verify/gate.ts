@@ -84,7 +84,8 @@ export function verifyInstall(
     seededTokens?: string[];
     files?: string[];
     // With targets, the content checks (tokens, markers, links, secrets, the
-    // enterprise section) read each target's text, never the file. A target
+    // enterprise section) read each target's text, never the file (the one
+    // exception is the heading check over `sectionFiles`). A target
     // whose path no longer exists is skipped. `files` still feeds the
     // handshake's server discovery.
     targets?: GateTarget[];
@@ -93,6 +94,12 @@ export function verifyInstall(
     // personal asserts it is absent. Omitted (unit tests, legacy callers) skips
     // the check entirely.
     profile?: "personal" | "enterprise";
+    // Enterprise only: files the section check reads for the
+    // "## Enterprise Conduct:" heading and nothing else (a presence check, as
+    // the detail file's path check is). The orchestrator names an AGENTS.md
+    // entry here when it gives no target because it is in conflict or kept
+    // (a standing conflict, unconfirmed, or kept). No other check reads them.
+    sectionFiles?: string[];
     // Enterprise: servers the gate must prove ABSENT from the destination's
     // live MCP configs. A named exception to artifact scoping: the fallback
     // path records no MCP artifact, and a survivor from a prior install lives
@@ -227,15 +234,21 @@ export function verifyInstall(
   // personal install carrying enterprise content (or the inverse) is a staging
   // bug this catches at the gate, not at the user's first session.
   if (opts.profile) {
-    const sectionPresent = contents.some(
-      (c) => c.path.toLowerCase().endsWith(".md") && c.text.includes("## Enterprise Conduct:"),
-    );
+    const wantEnterprise = opts.profile === "enterprise";
+    const SECTION = "## Enterprise Conduct:";
+    // The section is read from the content checked, and on enterprise also
+    // from the sectionFiles, for the heading only.
+    const sectionPresent =
+      contents.some((c) => c.path.toLowerCase().endsWith(".md") && c.text.includes(SECTION)) ||
+      (wantEnterprise &&
+        (opts.sectionFiles ?? []).some(
+          (f) => f.toLowerCase().endsWith(".md") && existsFile(f) && readFileSync(f, "utf8").includes(SECTION),
+        ));
     // The detail file is judged by its path among the gate's files (a path is
-    // never the user's text); the section is read from the content checked.
+    // never the user's text).
     const detailPresent = files.some((f) =>
       f.replace(/\\/g, "/").endsWith("/enterprise_data-boundary.md"),
     );
-    const wantEnterprise = opts.profile === "enterprise";
     const pass = wantEnterprise ? sectionPresent && detailPresent : !sectionPresent && !detailPresent;
     checks.push({
       name: "enterprise-content-matches-profile",

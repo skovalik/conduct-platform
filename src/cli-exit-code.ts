@@ -7,7 +7,7 @@
 //   1  verification gate failed (the install was rolled back)
 //   2  usage error (bad verb or input; decided in cli-impl before any run)
 //   3  completed, but artifacts were skipped over conflicts (see op.conflicts)
-//   4  refused: nothing was written (corrupt install state; see errors)
+//   4  refused: nothing written apart from settling an earlier interrupted write (corrupt state, interrupted uninstall; see errors)
 // Check order matters and is singular: errors first (a refusal short-circuits
 // before staging, so a refused run can never carry a REAL gate failure, and
 // checking verify first would misreport a refusal as a rollback), then the

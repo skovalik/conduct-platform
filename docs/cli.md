@@ -33,7 +33,7 @@ Exit codes (checked in this order: refusal, gate, conflicts):
 | `1` | The verification gate failed. For install-shaped verbs the install was rolled back; for `doctor` it means failing checks were found and nothing was changed. |
 | `2` | Usage or input error (bad verb, unreadable input JSON, missing `committedAt`). |
 | `3` | Completed, but one or more artifacts were skipped over a conflict (a user-edited region, an unparseable or diverged file). The paths are in `op.conflicts`; the skipped artifacts carry a standing-conflict flag in the record. For `doctor`, code 3 means standing conflicts exist and are named with their repair per direction, while its verified checks passed. |
-| `4` | Refused: nothing was written (for example a corrupt install state). The reason is in `errors`; a refusal short-circuits before staging, so it never carries a real gate result. |
+| `4` | Refused: nothing was written apart from settling an interrupted write that an earlier run left (for example a corrupt install state, or an interrupted uninstall). The reason is in `errors`; a refusal short-circuits before staging, so it never carries a real gate result. |
 
 ## The input JSON
 
@@ -47,7 +47,7 @@ Exit codes (checked in this order: refusal, gate, conflicts):
 | `profile` | `"personal"` \| `"enterprise"` | no | The install profile, a field on this JSON (there is no CLI flag). Omitted: a prior record's profile wins on every verb, else `personal`. An explicit profile differing from the recorded one refuses with exit `4`; the supported transition is uninstall, then reinstall. Enterprise expects the six enterprise tokens in `tokenMap` and gates third-party companions and MCP servers against `.conduct-platform/cleared-tools.json` at the root (fail-closed). |
 | `acceptedTools` | string[] | no | Tool names the user consented to. Only accepted MCP tools are wired into the harness MCP config, core servers included; `[]` means nothing is accepted. The install record keeps the set, and an `update` (or `install` over a prior record) that omits the field reuses it. An install from before consent tracking has no recorded set: an update without the field leaves it unknown, wires nothing new, and says so; pass the field once to record it. |
 | `hook` | boolean | no | Apply the SessionStart hook (project scope, explicit yes). At each session start it prints the CONTINUE HERE section of `memory/MEMORY.md`, and stays silent while that section is blank or still the seed; it no longer reminds about setup. On Claude Code it runs for sessions started at the root, not in a folder below it. |
-| `keep` | string[] | no | After an interrupted install whose write could not be confirmed: the paths whose edited copy of conduct's text you keep as yours. Conduct then owns none of it and adds nothing there. |
+| `keep` | string[] | no | After an interrupted install or update whose write could not be confirmed: the paths whose edited copy of conduct's text you keep as yours. Conduct then owns none of it and adds nothing there. |
 | `adopt` | boolean | no | After a lost or deleted install state: record content that already matches conduct's exactly as conduct's, so uninstall removes it. Without it, content found in place stays yours. |
 | `committedAt` | string | yes | The install date you confirmed. Required; the CLI never invents it. |
 | `packageRoot` | string | no | Where `.rulesync/`, `payload/`, and `scaffold/` live. Defaults to the current working directory. |

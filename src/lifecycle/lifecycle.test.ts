@@ -16,7 +16,7 @@ import {
   utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { install, uninstall, type Payload } from "./lifecycle.ts";
 import { readState, writeState, SCHEMA_VERSION, corruptStateMessage } from "./install-state.ts";
 import { parse as parseToml } from "smol-toml";
@@ -2948,3 +2948,151 @@ test("rule (a)'s key check leaves another install's saved values as they were", 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---------- Final review fix pass: I2 (roots spelled differently) and I3 (legacy co-owners) ----------
+
+test("roots: sameRoot reads one folder spelled with a trailing separator, mixed slashes or another drive-letter case as one root", async () => {
+  const m = (await import("./install-state.ts")) as unknown as Record<string, unknown>;
+  const sameRoot = m["sameRoot"] as undefined | ((a: string, b: string) => boolean);
+  assert.equal(typeof sameRoot, "function", "sameRoot is exported from install-state.ts");
+  const { dir } = tmp();
+  assert.equal(sameRoot!(dir, dir + sep), true, "trailing separator");
+  assert.equal(sameRoot!(dir, dir + sep + "x" + sep + ".."), true, "a path that resolves to the root");
+  assert.equal(sameRoot!(dir, join(dir, "sub")), false, "a subfolder is another root");
+  if (process.platform === "win32") {
+    assert.equal(sameRoot!(dir, dir.replace(/\\/g, "/")), true, "forward slashes");
+    const swapped = dir[0] === dir[0]!.toUpperCase() ? dir[0]!.toLowerCase() + dir.slice(1) : dir[0]!.toUpperCase() + dir.slice(1);
+    assert.equal(sameRoot!(dir, swapped), true, "drive-letter case");
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("roots: uninstalling codex keeps AGENTS.md for an antigravity install whose root is spelled differently, with the hand-over", () => {
+  const spellings = (dir: string): string[] =>
+    process.platform === "win32" ? [dir + sep, dir.replace(/\\/g, "/") + "/"] : [dir + sep];
+  const { dir: probe } = tmp();
+  const count = spellings(probe).length;
+  rmSync(probe, { recursive: true, force: true });
+  for (let i = 0; i < count; i++) {
+    const { dir, statePath } = tmp();
+    const alt = spellings(dir)[i]!;
+    const p = join(dir, "AGENTS.md");
+    install(agentsPayload(dir, "codex"), DATE, statePath);
+    const a = install(agentsPayload(alt, "antigravity"), DATE, statePath);
+    assert.equal(entriesAt(statePath, p, "antigravity")[0]?.["origin"], "found", `${alt}: ${JSON.stringify(a.notes)}`);
+    const before = readFileSync(p, "utf8");
+    const u = uninstall(dir, "codex", {}, statePath);
+    assert.ok(existsSync(p), `${alt}: AGENTS.md stays`);
+    assert.equal(readFileSync(p, "utf8"), before, `${alt}: AGENTS.md byte-identical`);
+    assert.ok(
+      u.notes.includes(`handed ${p} to the antigravity install, which uses the same content; its uninstall removes it`),
+      `${alt}: ${JSON.stringify(u.notes)}`,
+    );
+    uninstall(alt, "antigravity", {}, statePath);
+    assert.ok(!existsSync(p), `${alt}: the last install out removes the file`);
+    assert.equal(readState(statePath).state.installs.length, 0, `${alt}: no install left`);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Two records from before this branch that both own one block in AGENTS.md:
+// the second install claimed the block it found as its own region.
+function legacyCoOwned(): { dir: string; statePath: string; p: string } {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "AGENTS.md");
+  install(agentsPayload(dir, "codex"), DATE, statePath);
+  install(agentsPayload(dir, "antigravity"), DATE, statePath);
+  const { state } = readState(statePath);
+  const a = state.installs.find((i) => i.harness === "antigravity")!.artifacts[0]!;
+  a.region = { format: "markdown", recordedText: REGION, hash: a.region.hash };
+  delete (a as { origin?: string }).origin;
+  a.created = false;
+  writeState(state, statePath);
+  return { dir, statePath, p };
+}
+
+function alsoOwnsNote(path: string, harness: string): string {
+  return `left ${path}: the ${harness} install also owns this content; its uninstall removes it`;
+}
+
+test("legacy co-owners: the first uninstall leaves the shared block whole, the second removes it, in both orders", () => {
+  for (const [first, second] of [["codex", "antigravity"], ["antigravity", "codex"]] as const) {
+    const { dir, statePath, p } = legacyCoOwned();
+    const before = readFileSync(p, "utf8");
+    const u1 = uninstall(dir, first, {}, statePath);
+    assert.ok(existsSync(p), `${first} first: the file stays`);
+    assert.equal(readFileSync(p, "utf8"), before, `${first} first: the file stays whole`);
+    assert.ok(u1.notes.includes(alsoOwnsNote(p, second)), `${first} first: ${JSON.stringify(u1.notes)}`);
+    assert.deepEqual(u1.conflicts, [], `${first} first: no conflict`);
+    assert.deepEqual(readState(statePath).state.installs.map((i) => i.harness), [second], `${first} first: its record is gone`);
+    const u2 = uninstall(dir, second, {}, statePath);
+    assert.ok(!existsSync(p), `${first} first: the second uninstall removes the file: ${JSON.stringify(u2.notes)}`);
+    assert.deepEqual(u2.conflicts, []);
+    assert.equal(readState(statePath).state.installs.length, 0, `${first} first: no install left`);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("legacy co-owners: a config key two installs own with an equal value stays until the second uninstall, in both orders", () => {
+  for (const [first, second] of [["codex", "gemini"], ["gemini", "codex"]] as const) {
+    const { dir, statePath } = tmp();
+    const p = join(dir, ".mcp.json");
+    const json = { mcpServers: { recall: RECALL } };
+    install(cfgFor("codex", dir, p, json, ["mcpServers.recall"]), DATE, statePath);
+    install(cfgFor("gemini", dir, p, json, ["mcpServers.recall"]), DATE, statePath);
+    // The shape from before this branch: gemini owns the key it found.
+    const { state } = readState(statePath);
+    const g = state.installs.find((i) => i.harness === "gemini")!.artifacts[0]!;
+    g.region = { ...g.region, keyPaths: ["mcpServers.recall"] };
+    delete g.region.foundKeyPaths;
+    delete (g as { origin?: string }).origin;
+    g.created = false;
+    writeState(state, statePath);
+    const before = readFileSync(p, "utf8");
+    const u1 = uninstall(dir, first, {}, statePath);
+    assert.ok(existsSync(p), `${first} first: the file stays: ${JSON.stringify(u1.notes)}`);
+    assert.equal(readFileSync(p, "utf8"), before, `${first} first: the file stays whole`);
+    assert.ok(u1.notes.includes(alsoOwnsNote(p, second)), `${first} first: ${JSON.stringify(u1.notes)}`);
+    assert.deepEqual(readState(statePath).state.installs.map((i) => i.harness), [second], `${first} first: its record is gone`);
+    uninstall(dir, second, {}, statePath);
+    assert.ok(!existsSync(p), `${first} first: the second uninstall removes the entry and the file conduct created`);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("roots: samePath reads one file spelled with mixed separators or another drive-letter case as one path", async () => {
+  const m = (await import("./install-state.ts")) as unknown as Record<string, unknown>;
+  const samePath = m["samePath"] as undefined | ((a: string, b: string) => boolean);
+  assert.equal(typeof samePath, "function", "samePath is exported from install-state.ts");
+  const { dir } = tmp();
+  const p = join(dir, "AGENTS.md");
+  assert.equal(samePath!(p, dir + sep + "x" + sep + ".." + sep + "AGENTS.md"), true, "a path that resolves to the file");
+  assert.equal(samePath!(p, join(dir, "CLAUDE.md")), false, "another file");
+  if (process.platform === "win32") {
+    const swapped = p[0] === p[0]!.toUpperCase() ? p[0]!.toLowerCase() + p.slice(1) : p[0]!.toUpperCase() + p.slice(1);
+    assert.equal(samePath!(p, swapped), true, "drive-letter case");
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test(
+  "roots: uninstalling codex keeps AGENTS.md for an antigravity install whose root differs only in drive-letter case",
+  { skip: process.platform !== "win32" ? "drive letters and case-insensitive paths exist only on win32" : false },
+  () => {
+    const { dir, statePath } = tmp();
+    const alt = dir[0] === dir[0]!.toUpperCase() ? dir[0]!.toLowerCase() + dir.slice(1) : dir[0]!.toUpperCase() + dir.slice(1);
+    const p = join(dir, "AGENTS.md");
+    install(agentsPayload(dir, "codex"), DATE, statePath);
+    const a = install(agentsPayload(alt, "antigravity"), DATE, statePath);
+    assert.ok(a.notes.some((n) => /owned by the codex install/.test(n)), "antigravity relies on codex: " + JSON.stringify(a.notes));
+    const before = readFileSync(p, "utf8");
+    const u = uninstall(dir, "codex", {}, statePath);
+    assert.ok(existsSync(p), "AGENTS.md stays: " + JSON.stringify(u.notes));
+    assert.equal(readFileSync(p, "utf8"), before, "AGENTS.md byte-identical");
+    assert.ok(u.notes.some((n) => /^handed .* to the antigravity install/.test(n)), JSON.stringify(u.notes));
+    uninstall(alt, "antigravity", {}, statePath);
+    assert.ok(!existsSync(p), "the last install out removes the file");
+    assert.equal(readState(statePath).state.installs.length, 0, "no install left");
+    rmSync(dir, { recursive: true, force: true });
+  },
+);

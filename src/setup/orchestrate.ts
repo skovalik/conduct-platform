@@ -27,7 +27,7 @@ import {
   rmdirSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, dirname } from "node:path";
+import { join, relative, dirname, basename } from "node:path";
 import { emitReal } from "../emit/emit-real.ts";
 import { emitHook, sessionStartCommand, AGENTS_BANNER, CODEX_TRUST_NOTE } from "../emit/hooks.ts";
 import { GEMINI_IMPORT_STUB, GEMINI_MD_PATH, importsAgentsMd } from "../emit/emitters/gemini.ts";
@@ -54,7 +54,7 @@ import {
   type OpResult,
   type LifecycleTestHooks,
 } from "../lifecycle/lifecycle.ts";
-import { readState, findInstall, corruptStateMessage, stateDir } from "../lifecycle/install-state.ts";
+import { readState, findInstall, corruptStateMessage, stateDir, sameRoot } from "../lifecycle/install-state.ts";
 import { resolvePendingInState, keptNote, UNINSTALL_INTERRUPTED } from "../lifecycle/pending.ts";
 import { valueAtPath } from "../lifecycle/merge/deep-merge.ts";
 import { parse as parseToml } from "smol-toml";
@@ -766,6 +766,7 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
       targets: op.record ? gateTargets(op.record, readState(input.statePath).state) : [],
       mcpHandshake: input.verifyMcp !== false,
       profile,
+      sectionFiles: sectionFiles(op.record, profile),
       blockedServers: eff.blocked,
       probeConfigs: probeConfigPaths(dest, input.harness),
       handshakeOnly: Object.keys(eff.servers), // start only what was accepted and wired
@@ -862,7 +863,9 @@ function gatedPaths(artifacts: Artifact[]): string[] {
 // whole, since a blocked server there fails compliance whoever wrote it, and
 // the handshake's server discovery reads the gated `files` whole, since it
 // starts only the accepted set, so a user's own server never fails it. The
-// enterprise detail file is judged by its path among the gated `files`.
+// enterprise detail file is judged by its path among the gated `files`, and
+// an enterprise AGENTS.md entry in conflict or kept is read for the section's
+// heading only (sectionFiles).
 // `state` is the install state holding `rec`, to find a rule (b) owner.
 export function gateTargets(rec: InstallRecord, state: InstallState): GateTarget[] {
   const keep = new Set(gatedPaths(rec.artifacts));
@@ -912,6 +915,23 @@ export function gateTargets(rec: InstallRecord, state: InstallState): GateTarget
     if (any) out.push({ path: a.path, text: JSON.stringify(ours) });
   }
   return out;
+}
+
+// Enterprise: the AGENTS.md entries that give no gate target because they are
+// in conflict or kept (a standing conflict, unconfirmed, or kept). The gate
+// reads each only for the enterprise section's heading, so a user's edit to
+// conduct's block, or the copy they kept, never reads as a missing section
+// and rolls the install back. Personal installs get none.
+function sectionFiles(rec: InstallRecord | undefined, profile: InstallProfile): string[] {
+  if (!rec || profile !== "enterprise") return [];
+  return rec.artifacts
+    .filter(
+      (a) =>
+        a.format === "markdown" &&
+        basename(a.path).toLowerCase() === "agents.md" &&
+        (!!a.standingConflict || !!a.unconfirmed || !!a.kept),
+    )
+    .map((a) => a.path);
 }
 
 function onDiskConfig(a: Artifact): Record<string, unknown> {
@@ -1000,7 +1020,7 @@ export function releaseLauncher(root: string, statePath: string | undefined): { 
   if (corrupt) return { removed: false, keptFor: [] };
   const keptFor: string[] = [];
   for (const rec of state.installs) {
-    if (rec.root !== root || keptFor.includes(rec.harness)) continue;
+    if (!sameRoot(rec.root, root) || keptFor.includes(rec.harness)) continue;
     const ref = launcherRefOf(rec.artifacts);
     if (ref && launcherWiring(ref) !== "gone") keptFor.push(rec.harness);
   }
@@ -1085,6 +1105,7 @@ export function runDoctor(input: SetupInput): SetupReport {
     targets: gateTargets(rec, state),
     mcpHandshake: true,
     profile: docProfile,
+    sectionFiles: sectionFiles(rec, docProfile),
     blockedServers: docBlocked,
     probeConfigs: probeConfigPaths(input.root, input.harness),
     handshakeOnly: (rec.acceptedTools ?? []).filter((n) => !(docBlocked ?? []).includes(n)),

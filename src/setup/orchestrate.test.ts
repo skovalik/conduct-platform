@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { join, dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runSetup, runVerb } from "./orchestrate.ts";
 import { readState, writeState } from "../lifecycle/install-state.ts";
@@ -2229,4 +2229,79 @@ test("a personal install waiting under rule (b) for an enterprise owner passes i
   const doc = runVerb("doctor", personal({ ...ENTERPRISE_TOKENS, USER_NAME: "Example2" })); // acceptedTools: []
   assert.ok(doc.verify?.allPass, "doctor passes: " + JSON.stringify(doc.verify?.checks.filter((y) => !y.pass)));
   rmSync(dest, { recursive: true, force: true });
+});
+
+// --- final review fix pass: I1 (enterprise AGENTS.md in conflict) and I2 (roots spelled differently) ---
+
+test("enterprise: resume after an unconfirmed AGENTS.md write keeps the install, and keep leaves one copy of the rules", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const agents = join(dest, "AGENTS.md");
+  writeFileSync(agents, "# Mine\n", "utf8");
+  const base = sharedBase(dest, "codex", { tokenMap: ENTERPRISE_TOKENS, profile: "enterprise" });
+  const hooks = { afterFileWrite: (p: string): void => { if (p === agents) throw CRASH; } };
+  assert.equal(crashed(() => runVerb("install", { ...base, lifecycleTestHooks: hooks })), true, "the crash hook threw");
+  const landed = readFileSync(agents, "utf8");
+  assert.ok(landed.includes("## Enterprise Conduct:"), "the write landed with the section");
+  writeFileSync(agents, landed.replace("Plan before code", "Plan before code, my way"), "utf8");
+  const r1 = runVerb("resume", base);
+  assert.ok(!r1.notes.some((n) => /rolled back/.test(n)), "no rollback: " + JSON.stringify(r1.verify?.checks.filter((c) => !c.pass)));
+  const check = r1.verify?.checks.find((c) => c.name === "enterprise-content-matches-profile");
+  assert.ok(check?.pass, "the section is found in the file: " + JSON.stringify(check));
+  assert.ok(r1.notes.some((n) => /could not be confirmed/.test(n) && n.includes('"keep"')), JSON.stringify(r1.notes));
+  assert.ok(r1.op?.conflicts.includes(agents), "op.conflicts holds AGENTS.md");
+  assert.ok(readState(statePath).state.installs.some((i) => i.harness === "codex"), "the install stays");
+  const r2 = runVerb("resume", { ...base, keep: ["AGENTS.md"] });
+  assert.ok(r2.verify?.allPass, "keep passes the gate: " + JSON.stringify(r2.verify?.checks.filter((c) => !c.pass)));
+  assert.equal(exitCodeFor(r2), 0);
+  const text = readFileSync(agents, "utf8");
+  assert.equal(count(text, "## Enterprise Conduct:"), 1, "the enterprise section once");
+  assert.equal(count(text, "Plan before code"), 1, "the rules once");
+  assert.ok(text.includes("Plan before code, my way"), "the user's edited copy stays");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("enterprise: an update after the user edits a word in conduct's AGENTS.md block reports the conflict and keeps the install", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const agents = join(dest, "AGENTS.md");
+  const base = sharedBase(dest, "codex", { tokenMap: ENTERPRISE_TOKENS, profile: "enterprise" });
+  const r0 = runVerb("install", base);
+  assert.equal(exitCodeFor(r0), 0, "install: " + JSON.stringify(r0.verify?.checks.filter((c) => !c.pass)));
+  writeFileSync(agents, readFileSync(agents, "utf8").replace("Plan before code", "Plan before code, my way"), "utf8");
+  const r1 = runVerb("update", base);
+  assert.ok(!r1.notes.some((n) => /rolled back/.test(n)), "no rollback: " + JSON.stringify(r1.verify?.checks.filter((c) => !c.pass)));
+  assert.ok(r1.verify?.allPass, "the gate passes: " + JSON.stringify(r1.verify?.checks.filter((c) => !c.pass)));
+  assert.ok(r1.notes.includes(`conflict: ${agents} (our markdown region was edited)`), JSON.stringify(r1.notes));
+  assert.ok(r1.op?.conflicts.includes(agents), "op.conflicts holds AGENTS.md");
+  assert.equal(exitCodeFor(r1), 3);
+  const rec = readState(statePath).state.installs.find((i) => i.harness === "codex");
+  assert.ok(rec?.commitPoint, "the record is kept");
+  assert.ok(existsSync(join(dest, "memory")), "the memory files stay");
+  const doc = runVerb("doctor", base); // acceptedTools: []
+  const dcheck = doc.verify?.checks.find((c) => c.name === "enterprise-content-matches-profile");
+  assert.ok(dcheck?.pass, "doctor finds the section: " + JSON.stringify(dcheck));
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("uninstalling one hook harness keeps the launcher an install whose root has a trailing separator uses", () => {
+  const dest = destDir();
+  const stateDir = mkdtempSync(join(tmpdir(), "cp-state-"));
+  const statePath = join(stateDir, "_state.json");
+  const hooksDir = join(dest, ".conduct-platform", "hooks");
+  const alt = dest + sep; // the same folder, spelled with a trailing separator
+  runSetup(launcherBase(dest, statePath, "claude"));
+  const g = runSetup(launcherBase(alt, statePath, "gemini"));
+  assert.ok(g.verify?.allPass, "gemini installs: " + JSON.stringify(g.verify?.checks.filter((c) => !c.pass)));
+  const u1 = runVerb("uninstall", launcherBase(dest, statePath, "claude"));
+  assert.ok(existsSync(join(hooksDir, "run-hook.cmd")), "run-hook.cmd stays for gemini");
+  assert.ok(existsSync(join(hooksDir, "session-start")), "session-start stays for gemini");
+  assert.ok(
+    u1.notes.includes("hook launcher kept: the gemini install(s) in this folder still use it"),
+    "the note names gemini: " + JSON.stringify(u1.notes.filter((n) => /launcher/.test(n))),
+  );
+  runVerb("uninstall", launcherBase(alt, statePath, "gemini"));
+  assert.ok(!existsSync(join(dest, ".conduct-platform")), "the launcher folder is gone: " + JSON.stringify(filesUnder(dest)));
+  rmSync(dest, { recursive: true, force: true });
+  rmSync(stateDir, { recursive: true, force: true });
 });
