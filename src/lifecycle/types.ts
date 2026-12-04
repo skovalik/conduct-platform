@@ -30,6 +30,13 @@ export interface OwnedRegion {
   // Absent on records from older installs: uninstall then uses the join for
   // records with no separator (see removeMarkdownRegion).
   separator?: string;
+  // Conduct's own content the file already held when this install first met
+  // it: the install relies on it and owns none of it, and uninstall leaves it.
+  // markdown: the block found in place (recordedText stays "").
+  foundText?: string;
+  // json/toml: the desired key paths whose value was already in place (keyPaths
+  // never lists them). Absent on records from older installs.
+  foundKeyPaths?: string[];
   hash: string; // sha256 of the canonical owned content, for divergence detection
 }
 
@@ -53,6 +60,36 @@ export interface Artifact {
   // replaced only while unedited, and never rewritten or reported as a conflict
   // once the user edits it. Absent on records from older installs.
   seed?: boolean;
+  // markdown: an interrupted write to this path could not be confirmed (the
+  // file changed in the crash window and conduct's block is not in it). The
+  // entry owns nothing and carries an install-direction standing conflict until
+  // a later run inserts the block, or the user keeps their copy (`kept`).
+  unconfirmed?: true;
+  // markdown: the user kept their own copy of conduct's text here (the input's
+  // `keep`). The entry owns nothing, and no later update inserts at this path.
+  kept?: true;
+  // Where the entry's content came from. "written": conduct wrote what it owns
+  // (a config entry may also list found keys). "found": the file already held
+  // conduct's content, so the entry owns nothing and uninstall leaves the file.
+  // "adopted": taken over at the user's request. Absent reads as "written"
+  // (records from older installs).
+  origin?: "written" | "found" | "adopted";
+}
+
+// A write-ahead ledger entry: the intent of one lifecycle file write or delete,
+// recorded in the state before the file is touched and dropped once the entry
+// it leads to is recorded. A crash in between leaves it for the next run to
+// resolve against the file (see pending.ts). Hashes are raw sha256 of the exact
+// bytes, never canonical, so a whitespace-only difference never reads as landed.
+export interface PendingWrite {
+  path: string;
+  // "write": the artifact's entry stays in the record after the write.
+  // "remove": the entry leaves the record afterwards.
+  kind: "write" | "remove";
+  preSha: string | null; // the file's exact bytes before; null: the file did not exist
+  postSha: string | null; // the exact bytes about to be written; null: the file is deleted
+  artifact?: Artifact; // kind "write": the entry to record once the write lands
+  addedKeys?: string[]; // kind "write", config: the key paths this write adds or repairs
 }
 
 // The install profile. Enterprise adds the compliance layer (boundary rules,
@@ -77,6 +114,14 @@ export interface InstallRecord {
   // that names no set reuses this one. Absent on records that predate consent
   // tracking: the set is unknown, never read as "declined".
   acceptedTools?: string[];
+  // Lifecycle file writes in flight (write-ahead). Empty or absent once every
+  // write has been recorded.
+  pendingWrites?: PendingWrite[];
+  // Set by uninstall's first state write, and cleared when that uninstall
+  // finishes its pass (the record is removed, or retained over conflicts). A
+  // record that holds it is an interrupted uninstall: resume, install and
+  // update refuse until uninstall is re-run.
+  uninstalling?: true;
 }
 
 export interface InstallState {

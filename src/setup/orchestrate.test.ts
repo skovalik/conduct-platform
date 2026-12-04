@@ -1347,3 +1347,216 @@ test("hook: the codex trust note is not pushed for claude", async () => {
   assert.ok(!r.notes.includes(CODEX_TRUST_NOTE), JSON.stringify(r.notes));
   rmSync(dest, { recursive: true, force: true });
 });
+
+// --- ownership model Task 1: write-ahead ledger entries (Decision 1) ---
+
+const CRASH = new Error("simulated crash");
+
+function crashed(run: () => unknown): boolean {
+  try {
+    run();
+  } catch (e) {
+    if (e === CRASH) return true;
+    throw e;
+  }
+  return false;
+}
+
+test("doctor names a pending write left by an interrupted run", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS,
+    tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  runSetup(base);
+  const agents = join(dest, "AGENTS.md");
+  const loaded = readState(statePath);
+  (loaded.state.installs[0] as unknown as Record<string, unknown>)["pendingWrites"] = [
+    { path: agents, kind: "write", preSha: null, postSha: "0".repeat(64) },
+  ];
+  writeState(loaded.state, statePath);
+  const doc = runVerb("doctor", base);
+  assert.ok(doc.notes.some((n) => /interrupted write at/.test(n)), JSON.stringify(doc.notes));
+  assert.ok(doc.op?.conflicts.includes(agents), "op.conflicts holds the path");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("resume after a crashed uninstall refuses, doctor reports it, and uninstall finishes", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "codex", tokenMap: TOKENS,
+    tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  runSetup(base);
+  let writes = 0;
+  const hooks = { afterFileWrite: (): void => { if (++writes === 2) throw CRASH; } };
+  assert.equal(
+    crashed(() => runVerb("uninstall", { ...base, lifecycleTestHooks: hooks })),
+    true,
+    "the crash hook threw at the second artifact",
+  );
+  assert.equal(recordOf(statePath, dest)["uninstalling"], true, "the record says an uninstall is under way");
+  const r = runVerb("resume", base);
+  assert.ok(!r.notes.some((n) => /already complete/.test(n)), JSON.stringify(r.notes));
+  assert.ok(
+    r.notes.some((n) => /an uninstall of this harness was interrupted; re-run uninstall/.test(n)),
+    JSON.stringify(r.notes),
+  );
+  const doc = runVerb("doctor", base);
+  assert.ok(
+    doc.notes.some((n) => /an uninstall of this harness was interrupted; re-run uninstall/.test(n)),
+    JSON.stringify(doc.notes),
+  );
+  assert.ok((doc.op?.conflicts.length ?? 0) > 0, "doctor's op.conflicts is non-empty");
+  runVerb("uninstall", base);
+  assert.equal(readState(statePath).state.installs.length, 0, "the record is gone");
+  assert.ok(!existsSync(join(dest, "AGENTS.md")), "AGENTS.md conduct created is gone");
+  assert.ok(!existsSync(join(dest, "memory")), "the memory folder conduct created is gone");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("a first Gemini install that crashed after writing GEMINI.md re-runs without the already-imports note", () => {
+  const dest = destDir();
+  const gem = join(dest, "GEMINI.md");
+  const hooks = { afterFileWrite: (p: string): void => { if (p === gem) throw CRASH; } };
+  assert.equal(
+    crashed(() => runSetup({ ...geminiBase(dest), acceptedTools: [], lifecycleTestHooks: hooks })),
+    true,
+    "the crash hook threw at GEMINI.md",
+  );
+  const r = runSetup({ ...geminiBase(dest), acceptedTools: [] });
+  assert.ok(!r.notes.some((n) => /already imports/.test(n)), JSON.stringify(r.notes));
+  assert.ok(
+    r.op?.record?.artifacts.some((a) => a.path === gem && a.region.recordedText === "@./AGENTS.md"),
+    "GEMINI.md is owned",
+  );
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("resume after a landed write the user edited reports it unconfirmed and inserts no second copy", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const agents = join(dest, "AGENTS.md");
+  writeFileSync(agents, "# Mine\n", "utf8");
+  const base = {
+    root: dest, scope: "project" as const, harness: "codex", tokenMap: TOKENS,
+    tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  const hooks = { afterFileWrite: (p: string): void => { if (p === agents) throw CRASH; } };
+  assert.equal(crashed(() => runVerb("install", { ...base, lifecycleTestHooks: hooks })), true, "the crash hook threw");
+  const landed = readFileSync(agents, "utf8");
+  assert.equal(landed.split("Plan before code").length - 1, 1, "the write landed once");
+  writeFileSync(agents, landed.replace("Plan before code", "Plan before code, my way"), "utf8");
+  const r = runVerb("resume", base);
+  assert.equal(readFileSync(agents, "utf8").split("Plan before code").length - 1, 1, "no second copy");
+  assert.ok(r.notes.some((n) => /could not be confirmed/.test(n) && n.includes('"keep"')), JSON.stringify(r.notes));
+  assert.ok(r.op?.conflicts.includes(agents), "op.conflicts holds AGENTS.md");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("doctor on an interrupted uninstall with no artifact paths left still exits 3", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS,
+    tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  runSetup(base);
+  const loaded = readState(statePath);
+  const rec = loaded.state.installs[0] as unknown as Record<string, unknown>;
+  rec["uninstalling"] = true;
+  rec["artifacts"] = [];
+  writeState(loaded.state, statePath);
+  const doc = runVerb("doctor", base);
+  assert.ok(doc.op?.conflicts.includes(dest), "the record's root joins op.conflicts: " + JSON.stringify(doc.op?.conflicts));
+  assert.equal(exitCodeFor(doc), 3);
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("install and update refuse while an interrupted uninstall's flag is set", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS,
+    tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+  };
+  runSetup(base);
+  const loaded = readState(statePath);
+  (loaded.state.installs[0] as unknown as Record<string, unknown>)["uninstalling"] = true;
+  writeState(loaded.state, statePath);
+  const before = readFileSync(statePath, "utf8");
+  for (const verb of ["install", "update"] as const) {
+    const r = runVerb(verb, base);
+    assert.deepEqual(r.errors, ["an uninstall of this harness was interrupted; re-run uninstall"], verb);
+    assert.equal(exitCodeFor(r), 4, verb);
+    assert.equal(readFileSync(statePath, "utf8"), before, `${verb} wrote nothing`);
+  }
+  rmSync(dest, { recursive: true, force: true });
+});
+
+// --- ownership model Task 2: content found in place stays the user's (Decisions 2 and 7) ---
+
+test("enterprise: a second harness in one folder passes the gate through a found AGENTS.md", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = (harness: string) => ({
+    root: dest, scope: "project" as const, harness, tokenMap: ENTERPRISE_TOKENS,
+    tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, verifyMcp: false, profile: "enterprise" as const,
+  });
+  const agents = join(dest, "AGENTS.md");
+  const c = runSetup(base("claude"));
+  assert.ok(c.verify?.allPass, "claude green: " + JSON.stringify(c.verify?.checks));
+  const x = runSetup(base("codex"));
+  assert.ok(x.verify?.allPass, "codex green: " + JSON.stringify(x.verify?.checks));
+  const codexRec = readState(statePath).state.installs.find((i) => i.harness === "codex");
+  const entry = codexRec?.artifacts.find((a) => a.path === agents) as unknown as Record<string, unknown> | undefined;
+  assert.equal(entry?.["origin"], "found", JSON.stringify(entry));
+  const before = readFileSync(agents, "utf8");
+  runVerb("uninstall", base("codex"));
+  assert.equal(readFileSync(agents, "utf8"), before, "codex's uninstall leaves AGENTS.md byte-identical");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("hook: an identical SessionStart entry already in place is reported as in place", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: TOKENS,
+    tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, verifyMcp: false, hook: true,
+  };
+  runSetup(base);
+  rmSync(statePath);
+  const r = runSetup(base);
+  const hookNotes = r.notes.filter((n) => /hook/.test(n));
+  assert.ok(r.notes.some((n) => /already in place \(yours\)/.test(n)), JSON.stringify(hookNotes));
+  assert.ok(!r.notes.some((n) => /NOT wired/.test(n)), JSON.stringify(hookNotes));
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("hook: on Codex, an identical SessionStart entry already in place is followed by the trust note", async () => {
+  const { CODEX_TRUST_NOTE } = (await import("../emit/hooks.ts")) as { CODEX_TRUST_NOTE?: string };
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "codex", tokenMap: TOKENS,
+    tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16", packageRoot: REPO,
+    statePath, emitRunner: FAIL_RUNNER, verifyMcp: false, hook: true,
+  };
+  runSetup(base);
+  rmSync(statePath);
+  const r = runSetup(base);
+  const inPlace = r.notes.findIndex((n) => /already in place \(yours\)/.test(n));
+  assert.ok(inPlace >= 0, JSON.stringify(r.notes.filter((n) => /hook/.test(n))));
+  assert.ok(CODEX_TRUST_NOTE, "CODEX_TRUST_NOTE is exported");
+  assert.equal(r.notes[inPlace + 1], CODEX_TRUST_NOTE, "the trust note follows the in-place note");
+  rmSync(dest, { recursive: true, force: true });
+});

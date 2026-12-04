@@ -16,10 +16,17 @@ import {
   rmSync,
   rmdirSync,
 } from "node:fs";
-import { dirname, join, basename, relative, isAbsolute } from "node:path";
+import { dirname, join, basename, relative, isAbsolute, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Scope, ArtifactFormat, Artifact, InstallRecord, InstallProfile } from "./types.ts";
-import { hashCanonical } from "./hash.ts";
+import { hashCanonical, sha256 } from "./hash.ts";
+import {
+  ledgeredWrite,
+  resolvePendingWrites,
+  unconfirmedNote,
+  keptNote,
+  type LifecycleTestHooks,
+} from "./pending.ts";
 import {
   readState,
   writeState,
@@ -74,7 +81,19 @@ export interface Payload {
   // key is judged against the PRIOR record's recorded value, whether or not
   // its file is still in the payload. `path` is copied from the prior record.
   removeOwned?: Array<{ path: string; keyPaths: string[] }>;
+  // Paths (root-relative or absolute) whose unconfirmed entry the user keeps as
+  // their own copy of conduct's text: the entry owns nothing, its conflict
+  // clears, and no later update inserts there. Acts only on an unconfirmed entry.
+  keep?: string[];
+  // Internal: set only by the orchestrator, never by a caller's input. The
+  // paths whose pending write the orchestrator resolved as unconfirmed in this
+  // run (it resolves before the lifecycle does, so the lifecycle's own resolve
+  // finds nothing pending). They are reported and skipped exactly as the
+  // lifecycle's own unconfirmed paths are: nothing is inserted there this run.
+  unconfirmedNow?: string[];
 }
+
+export type { LifecycleTestHooks } from "./pending.ts";
 
 export type RemovalOutcome = "removed" | "absent" | "left" | "unparseable";
 
@@ -84,7 +103,9 @@ export interface OpResult {
   collisions: string[]; // json leaf paths where the user's value was preserved
   notes: string[];
   // A refusal: the verb declined to act (corrupt state, disallowed transition)
-  // and wrote NOTHING. The orchestrator lifts this into SetupReport.errors so
+  // and wrote NOTHING (the lifecycle refuses before it resolves any pending
+  // write). The orchestrator lifts this into SetupReport.errors (whose own
+  // refusals may resolve pending writes first; see there) so
   // scripted callers see a distinct outcome instead of vacuous success.
   refused?: string;
   // One entry per key listed in payload.removeOwned. The lifecycle adds no
@@ -156,12 +177,27 @@ function upsertArtifact(rec: InstallRecord, art: Artifact): void {
   else rec.artifacts.push(art);
 }
 
+// The entry relies on content the file already held when this install first
+// met it (Decision 7: an absent origin reads as "written").
+export function isFound(a: Artifact): boolean {
+  return a.origin === "found";
+}
+
+// Does the entry own any content in its file: region text (markdown) or key
+// paths (config)? A kept copy owns nothing.
+export function ownsContent(a: Artifact): boolean {
+  if (a.kept) return false;
+  if (a.format === "markdown") return (a.region.recordedText ?? "") !== "";
+  return (a.region.keyPaths ?? []).length > 0;
+}
+
 // install also serves as update: when a prior record exists, the recorded region
 // text drives a replace rather than an insert.
 export function install(
   payload: Payload,
   committedAt: string,
   statePath?: string,
+  hooks?: LifecycleTestHooks,
 ): OpResult {
   const { state, corrupt } = readState(statePath);
   if (corrupt) {
@@ -170,6 +206,13 @@ export function install(
     return { conflicts: [], collisions: [], notes: [], refused: corruptStateMessage(statePath) };
   }
   const prior = findInstall(state, payload.root, payload.harness);
+  // A write a crashed run left pending is resolved before anything else, so
+  // the prior record below holds what actually landed.
+  const resolved = prior?.pendingWrites?.length ? resolvePendingWrites(state, prior) : undefined;
+  if (prior && resolved) {
+    upsertInstall(state, prior);
+    writeState(state, statePath);
+  }
   const conflicts: string[] = [];
   const collisions: string[] = [];
   const notes: string[] = [];
@@ -191,13 +234,57 @@ export function install(
     artifacts: prior ? prior.artifacts.map((a) => ({ ...a, region: { ...a.region } })) : [],
     commitPoint: false,
     profile: payload.profile ?? prior?.profile,
+    // An interrupted uninstall's flag is carried (the orchestrator refuses
+    // install and update while it is set).
+    ...(prior?.uninstalling ? { uninstalling: true as const } : {}),
   };
   const acceptedTools = payload.acceptedTools ?? prior?.acceptedTools;
   if (acceptedTools) rec.acceptedTools = [...acceptedTools];
+
+  // keep: an unconfirmed entry whose path the user names becomes their own
+  // copy of conduct's text. It owns nothing, and its conflict clears.
+  const keep = new Set((payload.keep ?? []).map((k) => resolve(payload.root, k)));
+  // This run's unconfirmed paths: from the lifecycle's own resolve, and from
+  // the orchestrator's when it resolved first (only paths still unconfirmed).
+  const unconfirmedNow = new Set([
+    ...(resolved?.unconfirmed ?? []),
+    ...(payload.unconfirmedNow ?? []).filter((p) => rec.artifacts.some((a) => a.path === p && a.unconfirmed)),
+  ]);
+  rec.artifacts = rec.artifacts.map((a) => {
+    if (!a.unconfirmed || !keep.has(a.path)) return a;
+    unconfirmedNow.delete(a.path);
+    const kept: Artifact = {
+      ...a,
+      region: { format: a.format, recordedText: "", hash: hashCanonical("") },
+      writtenAndVerified: false,
+      kept: true,
+    };
+    delete kept.unconfirmed;
+    delete kept.standingConflict;
+    return kept;
+  });
+  // A markdown write this run could not confirm waits for the user: this run
+  // inserts nothing there (a second copy is the bug), and says what to do.
+  for (const p of unconfirmedNow) {
+    conflicts.push(p);
+    notes.push(unconfirmedNote(p, payload.root));
+  }
   upsertInstall(state, rec);
   writeState(state, statePath); // open the ledger (commitPoint still false)
 
+  // Markdown files that already held conduct's block (found): one note for
+  // all of them after the loop, not one per file.
+  const foundFiles: string[] = [];
+  // Markdown files where an update added conduct's current block beside the
+  // user's copy of an earlier one: one note for all of them, as above.
+  const copyFiles: string[] = [];
   for (const pa of payload.artifacts) {
+    // A path the user kept as theirs, or one this run could not confirm.
+    if (rec.artifacts.some((a) => a.path === pa.path && a.kept)) {
+      notes.push(keptNote(pa.path));
+      continue;
+    }
+    if (unconfirmedNow.has(pa.path)) continue;
     const existedBefore = existsSync(pa.path);
     const existing = readFileOr(pa.path, "");
     const cs = collisionState(pa.path, prior);
@@ -206,6 +293,12 @@ export function install(
     // Set for a seed laid over an absent file: conduct created it, whatever a
     // prior entry said, so uninstall can remove it again.
     let createdNow: boolean | undefined;
+    // config: the key paths this write adds or repairs (its pending entry's
+    // addedKeys).
+    let writeKeys: string[] | undefined;
+    // The entry's origin: conduct's write, unless a config entry owns nothing
+    // and relies on found keys.
+    let origin: Artifact["origin"] = "written";
 
     if (pa.format === "markdown") {
       const priorArt = prior?.artifacts.find((x) => x.path === pa.path);
@@ -262,7 +355,17 @@ export function install(
               : removeMarkdownRegion(existing, recorded, priorArt.region.separator);
           if (rm && rm.status === "removed" && contentEmpty("markdown", rm.merged)) rm = undefined;
           if (rm && rm.status === "removed") {
-            if (rm.merged !== existing) writeAtomic(pa.path, rm.merged);
+            const out = rm.merged;
+            if (out !== existing) {
+              ledgeredWrite(
+                state,
+                rec,
+                statePath,
+                { path: pa.path, kind: "remove", preSha: sha256(existing), postSha: sha256(out) },
+                () => writeAtomic(pa.path, out),
+                hooks,
+              );
+            }
             notes.push(`removed conduct's old rule index from your ${pa.path}; the rules carry it now`);
           } else if (rm) {
             notes.push(`kept your ${pa.path} as it is; conduct's old index in it was edited`);
@@ -276,6 +379,27 @@ export function install(
         }
       }
       if (!r) r = upsertMarkdownRegion(existing, priorRegionText(prior, pa.path), pa.markdownRegion ?? "");
+      const block = (pa.markdownRegion ?? "").trimEnd();
+      if (!pa.seed && existedBefore && block !== "" && r.status === "unchanged" && priorRegionText(prior, pa.path) === "") {
+        // Found: the file already holds conduct's block and this install owns
+        // no text in it. The block stays the user's: nothing is written, the
+        // entry owns nothing, and uninstall leaves the file. The entry is
+        // recorded so the gate and doctor still see the file. (A seed never
+        // gets here: its own rules above decide it.)
+        upsertArtifact(rec, {
+          path: pa.path,
+          format: "markdown",
+          sha256: hashCanonical(existing),
+          region: { format: "markdown", recordedText: "", foundText: block, hash: hashCanonical(pa.markdownRegion ?? "") },
+          writtenAndVerified: true,
+          created: false,
+          origin: "found",
+        });
+        foundFiles.push(pa.path);
+        upsertInstall(state, rec);
+        writeState(state, statePath);
+        continue;
+      }
       if (r.status === "conflict") {
         conflicts.push(pa.path);
         notes.push(`conflict: ${pa.path} (our markdown region was edited)`);
@@ -301,6 +425,11 @@ export function install(
         continue;
       }
       merged = r.merged;
+      // An update inserts conduct's current block beside the user's copy of an
+      // earlier block (the prior entry was found, and its text is still here):
+      // the copy stays the user's, and the run says so once.
+      const priorFound = priorArt && isFound(priorArt) ? priorArt.region.foundText ?? "" : "";
+      if (r.status === "inserted" && priorFound !== "" && existing.includes(priorFound)) copyFiles.push(pa.path);
       // An insert records the separator it wrote; a replace or an unchanged
       // update carries the prior entry's (or its absence, for older records).
       const separator =
@@ -380,18 +509,32 @@ export function install(
           (k) => !div.divergent.includes(k) && valueAtPath(mergedObj, k) !== undefined,
         );
       }
-      const owned = ownedAfterCollisions([...newPaths, ...carried], r.collisions);
-      // Conduct never edits inside an entry it does not own. Each desired path a
-      // collision disowned that was on disk before the merge goes back to its
-      // value before the merge, so keys the merge added or repaired inside the
-      // user's entry never reach the file. The value comes from a fresh parse of
-      // the existing text, used only for this.
+      // A fresh parse of the existing text: what was on disk before the merge.
       const before = parseConfig(pa.format, existing) ?? {};
-      const putBack = newPaths.filter((k) => !owned.includes(k) && valueAtPath(before, k) !== undefined);
-      const underPutBack = (key: string): boolean =>
-        putBack.some((k) => key === k || key.startsWith(k + "."));
-      const addedKeys = r.addedKeys.filter((k) => !underPutBack(k));
-      const replacedKeys = r.replacedKeys.filter((k) => !underPutBack(k));
+      // Conduct owns what it added (a path absent before the merge), what it
+      // owned before (repaired as needed), and what it carries, and nothing it
+      // found. Collisions still disown.
+      const priorOwned = new Set(priorArt?.region.keyPaths ?? []);
+      const owned = ownedAfterCollisions(
+        [...newPaths.filter((k) => valueAtPath(before, k) === undefined || priorOwned.has(k)), ...carried],
+        r.collisions,
+      );
+      // Every other desired path that was on disk before the merge is the
+      // user's. Equal means the merge added, replaced and collided nothing at
+      // or under the path (key order never matters): found. Any other value
+      // goes back to its value before the merge, so conduct never edits inside
+      // an entry it does not own: keys the merge added or repaired inside it
+      // never reach the file. A found path the record does not own is never
+      // repaired: a repair under it puts it back, and it stops being found.
+      const atOrUnder = (k: string) => (key: string): boolean => key === k || key.startsWith(k + ".");
+      const userPaths = newPaths.filter((k) => !owned.includes(k) && valueAtPath(before, k) !== undefined);
+      const touched = (k: string): boolean =>
+        [...r.addedKeys, ...r.replacedKeys, ...r.collisions].some(atOrUnder(k));
+      const foundPaths = userPaths.filter((k) => !touched(k));
+      const putBack = userPaths.filter((k) => touched(k));
+      const underUser = (key: string): boolean => userPaths.some((k) => atOrUnder(k)(key));
+      const addedKeys = r.addedKeys.filter((k) => !underUser(k));
+      const replacedKeys = r.replacedKeys.filter((k) => !underUser(k));
       if (putBack.length > 0) {
         const mergedObj = parseConfig(pa.format, r.merged) ?? {};
         // The value is written as parsed, never cloned: structuredClone turns
@@ -402,8 +545,10 @@ export function install(
       // "Nothing changed" comes from the merge outcome, never from comparing
       // serializations (smol-toml writes sub-tables after plain values, so key
       // order alone would read as a change). With nothing added or repaired, the
-      // existing bytes stay, formatting and TOML comments included.
+      // existing bytes stay, formatting and TOML comments included. That covers
+      // a file where every desired path was found or put back.
       if (existing.trim() !== "" && addedKeys.length === 0 && replacedKeys.length === 0) merged = existing;
+      writeKeys = [...addedKeys, ...replacedKeys];
       const carriedOwned = carried.filter((k) => owned.includes(k));
       // Counted over the new paths only, so the note never prints a negative.
       const disownedCount = newPaths.length - ownedAfterCollisions(newPaths, r.collisions).length;
@@ -413,11 +558,19 @@ export function install(
         format: pa.format,
         keyPaths: owned,
         recordedJson,
+        ...(foundPaths.length > 0 ? { foundKeyPaths: foundPaths } : {}),
         hash: hashCanonical(JSON.stringify(pa.json ?? {})),
       };
+      // An entry that owns nothing and relies on found keys is found; one that
+      // owns some keys is conduct's write, with its found keys listed.
+      origin = owned.length === 0 && foundPaths.length > 0 ? "found" : "written";
+      // Found paths, and put-back paths with no collision, count as already in
+      // place; a put-back path with a collision counts as collided.
+      const inPlace = foundPaths.length + putBack.filter((k) => ownedAfterCollisions([k], r.collisions).length === 1).length;
       const repaired = replacedKeys.length ? `, repaired ${replacedKeys.length} owned` : "";
       const disowned = disownedCount ? `, ${disownedCount} collided key(s) stay the user's` : "";
-      notes.push(`${cs}: merged ${addedKeys.length} ${pa.format} key(s)${repaired}${disowned} into ${pa.path}`);
+      const already = inPlace ? `, ${inPlace} key(s) already in place stay the user's` : "";
+      notes.push(`${cs}: merged ${addedKeys.length} ${pa.format} key(s)${repaired}${disowned}${already} into ${pa.path}`);
       if (carriedOwned.length > 0) {
         notes.push(
           `carried ${carriedOwned.length} owned key(s) no longer shipped in ${pa.path}; uninstall still removes them: ${carriedOwned.slice(0, 3).join(", ")}`,
@@ -433,25 +586,65 @@ export function install(
       continue;
     }
 
-    // An update with nothing new leaves the file alone: no rewrite, so its
-    // modified time stays and a symlink at the path is not replaced.
-    if (!(existedBefore && merged === existing)) writeAtomic(pa.path, merged);
-    const verify = readFileOr(pa.path, "");
-    const writtenAndVerified = hashCanonical(verify) === hashCanonical(merged);
-    upsertArtifact(rec, {
+    const entry: Artifact = {
       path: pa.path,
       format: pa.format,
-      sha256: hashCanonical(verify),
+      sha256: hashCanonical(merged),
       region,
-      writtenAndVerified,
+      writtenAndVerified: true,
       // created carries forward across updates: what matters is whether the FIRST
       // install found a file here, not whether this re-install did. A seed laid
       // over an absent file is conduct's, whatever a prior entry said.
       created: createdNow ?? prior?.artifacts.find((x) => x.path === pa.path)?.created ?? !existedBefore,
       ...(pa.seed && pa.format === "markdown" ? { seed: true } : {}),
-    });
-    upsertInstall(state, rec);
-    writeState(state, statePath); // ledger after each artifact (crash-safe)
+      origin,
+    };
+    // An update with nothing new leaves the file alone: no rewrite, so its
+    // modified time stays and a symlink at the path is not replaced. Such a
+    // write takes no pending entry.
+    if (existedBefore && merged === existing) {
+      upsertArtifact(rec, entry);
+      upsertInstall(state, rec);
+      writeState(state, statePath); // ledger after each artifact (crash-safe)
+      continue;
+    }
+    const content = merged;
+    ledgeredWrite(
+      state,
+      rec,
+      statePath,
+      {
+        path: pa.path,
+        kind: "write",
+        preSha: existedBefore ? sha256(existing) : null,
+        postSha: sha256(content),
+        artifact: entry,
+        ...(writeKeys ? { addedKeys: writeKeys } : {}),
+      },
+      () => {
+        writeAtomic(pa.path, content);
+        const verify = readFileOr(pa.path, "");
+        return {
+          sha256: hashCanonical(verify),
+          writtenAndVerified: hashCanonical(verify) === hashCanonical(content),
+        };
+      },
+      hooks,
+    );
+  }
+  if (foundFiles.length > 0) {
+    notes.push(
+      `found: ${foundFiles.length} file(s) already hold conduct's text (${foundFiles.slice(0, 3).join(", ")}); ` +
+        `they stay yours, and uninstall leaves them. If an earlier conduct install wrote them and its install ` +
+        `state was lost, run install with "adopt": true`,
+    );
+  }
+  if (copyFiles.length > 0) {
+    // No "adopt" here: adopt takes only content equal to the current payload.
+    notes.push(
+      `found: ${copyFiles.length} file(s) hold your copy of conduct's earlier text (${copyFiles.slice(0, 3).join(", ")}); ` +
+        `it stays yours, and conduct added its current text beside it. Delete your copy if you no longer want it.`,
+    );
   }
 
   // The removal step (removeOwned): after every artifact, before the commit
@@ -461,17 +654,23 @@ export function install(
     const priorArt = prior?.artifacts.find((a) => a.path === ro.path);
     const entry = rec.artifacts.find((a) => a.path === ro.path);
     if (!priorArt || !entry || (entry.format !== "json" && entry.format !== "toml")) continue;
-    const base = parseConfig(entry.format, readFileOr(ro.path, ""));
+    const before = readFileOr(ro.path, "");
+    const base = parseConfig(entry.format, before);
     if (!base) {
       // Unparseable: the file and its entry stay exactly as they are.
       for (const key of ro.keyPaths) removed.push({ path: ro.path, key, outcome: "unparseable" });
       continue;
     }
     const priorRecorded = priorArt.region.recordedJson;
-    // Never mutate an object the prior record (or the seeded copy) shares.
-    entry.region = {
-      ...entry.region,
-      recordedJson: entry.region.recordedJson ? structuredClone(entry.region.recordedJson) : undefined,
+    // The entry after the removal. Never mutate an object the prior record (or
+    // the seeded copy) shares, and never change the record before the file
+    // write lands: the ledgered write records it.
+    const next: Artifact = {
+      ...entry,
+      region: {
+        ...entry.region,
+        recordedJson: entry.region.recordedJson ? structuredClone(entry.region.recordedJson) : undefined,
+      },
     };
     let changed = false;
     for (const key of ro.keyPaths) {
@@ -486,25 +685,48 @@ export function install(
       } else {
         outcome = "left"; // the user changed it: it stays, and is not ours
       }
-      entry.region.keyPaths = (entry.region.keyPaths ?? []).filter((k) => k !== key);
-      if (entry.region.recordedJson) deletePath(entry.region.recordedJson, key.split("."));
+      next.region.keyPaths = (next.region.keyPaths ?? []).filter((k) => k !== key);
+      if (next.region.recordedJson) deletePath(next.region.recordedJson, key.split("."));
       removed.push({ path: ro.path, key, outcome });
     }
-    if (changed) {
+    const merged = changed ? serializeConfig(entry.format, base) : before;
+    if (!changed || merged === before) {
+      upsertArtifact(rec, next);
+      upsertInstall(state, rec);
+      writeState(state, statePath); // ledger after each removal (crash-safe)
+    } else if (entry.created && contentEmpty(entry.format, merged)) {
       // Rewriting re-serializes the file (TOML comments are lost, as at
       // uninstall). A created file the removal empties goes, as at uninstall.
-      const merged = serializeConfig(entry.format, base);
-      if (entry.created && contentEmpty(entry.format, merged)) {
-        rmSync(ro.path);
-        pruneEmptyDirs(dirname(ro.path), payload.root);
-        rec.artifacts = rec.artifacts.filter((a) => a !== entry);
-      } else {
-        writeAtomic(ro.path, merged);
-        entry.sha256 = hashCanonical(readFileOr(ro.path, ""));
-      }
+      ledgeredWrite(
+        state,
+        rec,
+        statePath,
+        { path: ro.path, kind: "remove", preSha: sha256(before), postSha: null },
+        () => {
+          rmSync(ro.path);
+          pruneEmptyDirs(dirname(ro.path), payload.root);
+        },
+        hooks,
+      );
+    } else {
+      ledgeredWrite(
+        state,
+        rec,
+        statePath,
+        {
+          path: ro.path,
+          kind: "write",
+          preSha: sha256(before),
+          postSha: sha256(merged),
+          artifact: { ...next, sha256: hashCanonical(merged) },
+        },
+        () => {
+          writeAtomic(ro.path, merged);
+          return { sha256: hashCanonical(readFileOr(ro.path, "")) };
+        },
+        hooks,
+      );
     }
-    upsertInstall(state, rec);
-    writeState(state, statePath); // ledger after each removal (crash-safe)
   }
 
   rec.commitPoint = true;
@@ -564,6 +786,7 @@ export function uninstall(
   harness: string,
   opts: UninstallOptions = {},
   statePath?: string,
+  hooks?: LifecycleTestHooks,
 ): OpResult {
   const { state, corrupt } = readState(statePath);
   if (corrupt) {
@@ -577,15 +800,30 @@ export function uninstall(
     notes.push("nothing to uninstall (no install record)");
     return { conflicts, collisions, notes };
   }
+  // A write a crashed run left pending is resolved before anything else. The
+  // first state write marks the uninstall as under way: per-artifact writes
+  // leave a shorter record that looks healthy, so the flag is what tells an
+  // interrupted uninstall apart. It is cleared when this pass finishes (the
+  // record is removed, or retained over conflicts).
+  if (rec.pendingWrites?.length) resolvePendingWrites(state, rec);
+  rec.uninstalling = true;
+  upsertInstall(state, rec);
+  writeState(state, statePath);
 
   const preserve = new Set(opts.preserve ?? []);
   // Entries that could NOT be removed stay in a retained record (with an
   // uninstall-direction standingConflict), so a repaired retry can finish and
-  // no owned key is ever stranded untracked. Resolved entries drop here.
+  // no owned key is ever stranded untracked. Each removed entry leaves the
+  // record with its own state write; the rest drop at the end.
   const retained: Artifact[] = [];
+  const keepRetained = (a: Artifact): void => {
+    const flagged: Artifact = { ...a, region: { ...a.region }, standingConflict: "uninstall" };
+    retained.push(flagged);
+    rec.artifacts = rec.artifacts.map((x) => (x.path === a.path ? flagged : x));
+  };
   let backedUp = 0;
   let backupFailed = false;
-  for (const a of rec.artifacts) {
+  for (const a of [...rec.artifacts]) {
     if (preserve.has(a.path)) {
       notes.push(`preserved (never delete): ${a.path}`);
       continue;
@@ -593,6 +831,11 @@ export function uninstall(
     const existing = readFileOr(a.path, "");
     if (existing === "") {
       notes.push(`missing, skipping: ${a.path}`);
+      continue;
+    }
+    if (isFound(a) && !ownsContent(a)) {
+      // The file held this content before the install: no write, no backup.
+      notes.push(`kept ${a.path}: its content was there before the install`);
       continue;
     }
     if (opts.backupDir) {
@@ -616,16 +859,41 @@ export function uninstall(
     // Removal leaves either the user's remaining content, or (for a file our
     // install created) an empty husk. Husks are deleted, not written back, and
     // the directories they emptied are folded up to the root.
+    // Each write or delete is ledgered (kind "remove": the entry leaves the
+    // record with it); a removal whose bytes equal the file's writes nothing.
     const finish = (merged: string, what: string): void => {
       if (a.created && contentEmpty(a.format, merged)) {
-        rmSync(a.path);
-        pruneEmptyDirs(dirname(a.path), root);
+        ledgeredWrite(
+          state,
+          rec,
+          statePath,
+          { path: a.path, kind: "remove", preSha: sha256(existing), postSha: null },
+          () => {
+            rmSync(a.path);
+            pruneEmptyDirs(dirname(a.path), root);
+          },
+          hooks,
+        );
         notes.push(`removed ${a.path} (created by the install, empty after removing our ${what})`);
       } else {
-        writeAtomic(a.path, merged);
+        if (merged !== existing) {
+          ledgeredWrite(
+            state,
+            rec,
+            statePath,
+            { path: a.path, kind: "remove", preSha: sha256(existing), postSha: sha256(merged) },
+            () => writeAtomic(a.path, merged),
+            hooks,
+          );
+        }
         notes.push(`removed our ${what} from ${a.path}`);
       }
     };
+    if (a.kept) {
+      // The user's own copy of conduct's text: conduct owns none of it.
+      notes.push(`owned nothing in ${a.path}; file untouched`);
+      continue;
+    }
     if (a.format === "markdown" && a.seed) {
       // A seed comes out only while unedited. Edited (by hash, or its region
       // text no longer found) it is the user's: kept, and not a conflict.
@@ -642,7 +910,7 @@ export function uninstall(
       if (r.status === "conflict") {
         conflicts.push(a.path);
         notes.push(`conflict: ${a.path} (our region was edited; left in place)`);
-        retained.push({ ...a, region: { ...a.region }, standingConflict: "uninstall" });
+        keepRetained(a);
         continue;
       }
       finish(r.merged, "region");
@@ -663,7 +931,7 @@ export function uninstall(
         notes.push(
           `conflict: ${a.path} cannot attribute owned values (record predates recorded values); run update first, then uninstall`,
         );
-        retained.push({ ...a, region: { ...a.region }, standingConflict: "uninstall" });
+        keepRetained(a);
         continue;
       }
       const div =
@@ -673,7 +941,7 @@ export function uninstall(
       if (div.status === "parse-conflict") {
         conflicts.push(a.path);
         notes.push(`conflict: ${a.path} (existing content could not be parsed; left untouched)`);
-        retained.push({ ...a, region: { ...a.region }, standingConflict: "uninstall" });
+        keepRetained(a);
         continue;
       }
       if (div.divergent.length > 0) {
@@ -681,7 +949,7 @@ export function uninstall(
         notes.push(
           `conflict: ${a.path} owned key(s) changed since we wrote them (${div.divergent.slice(0, 3).join(", ")}); left in place`,
         );
-        retained.push({ ...a, region: { ...a.region }, standingConflict: "uninstall" });
+        keepRetained(a);
         continue;
       }
       const rm =
@@ -713,6 +981,9 @@ export function uninstall(
 
   if (retained.length > 0) {
     rec.artifacts = retained;
+    // The pass finished: the flag marks only an uninstall that did not. The
+    // retained entries' uninstall-direction conflicts carry what is left.
+    delete rec.uninstalling;
     upsertInstall(state, rec);
     writeState(state, statePath);
     notes.push(

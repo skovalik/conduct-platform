@@ -21,7 +21,16 @@ import type { InstallState, InstallRecord } from "./types.ts";
 // 3: artifacts gained `standingConflict` (a conflict outcome that survives the
 // OpResult). The enterprise profile field and the bundled-tools ledger ride this
 // same version when their arcs land, and so does the markdown region's
-// `separator` (the line breaks an insert added before our region). All additions optional; older records read
+// `separator` (the line breaks an insert added before our region). So do the
+// write-ahead ledger fields: records gained `pendingWrites` (a lifecycle file
+// write or delete in flight) and `uninstalling` (an interrupted uninstall), and
+// artifacts gained `unconfirmed` (an interrupted markdown write that could not
+// be confirmed) and `kept` (the user kept their own copy of conduct's text).
+// So does content found in place: artifacts gained `origin` ("written",
+// "found" or "adopted"; absent reads as "written"), and regions gained
+// `foundText` (markdown) and `foundKeyPaths` (config), conduct's content the
+// file already held, which the install relies on and owns none of.
+// All additions optional; older records read
 // fine. writeState stamps the current version on every write, so an upgraded
 // file declares the shape it actually holds.
 export const SCHEMA_VERSION = 3;

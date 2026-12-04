@@ -49,8 +49,10 @@ import {
   type Payload,
   type PayloadArtifact,
   type OpResult,
+  type LifecycleTestHooks,
 } from "../lifecycle/lifecycle.ts";
 import { readState, findInstall, corruptStateMessage, stateDir } from "../lifecycle/install-state.ts";
+import { resolvePendingInState, keptNote, UNINSTALL_INTERRUPTED } from "../lifecycle/pending.ts";
 import { valueAtPath } from "../lifecycle/merge/deep-merge.ts";
 import { parse as parseToml } from "smol-toml";
 import { verifyInstall, type VerifyResult } from "../verify/gate.ts";
@@ -81,6 +83,13 @@ export interface SetupInput {
   // An explicit profile that DIFFERS from the recorded one refuses: in-place
   // transitions are not supported in v1 (uninstall, then reinstall).
   profile?: InstallProfile;
+  // After an interrupted install whose write could not be confirmed: the paths
+  // (root-relative or absolute) whose edited copy of conduct's text the user
+  // keeps as theirs. Conduct then owns none of it and adds nothing there.
+  keep?: string[];
+  // Test seam (like emitRunner): called around each lifecycle file write or
+  // delete; a hook that throws simulates a crash. Never set in real installs.
+  lifecycleTestHooks?: LifecycleTestHooks;
 }
 
 export interface Onboarding {
@@ -97,14 +106,17 @@ export interface SetupReport {
   usedFallback: boolean;
   onboarding: Onboarding;
   notes: string[];
-  // Refusals: the verb declined to act and wrote nothing (corrupt install
-  // state, disallowed transition). Non-empty errors means NO lifecycle write
-  // started and any verify present is not evidence of anything. The CLI maps
-  // this to its own exit code so scripts never read a refusal as success.
+  // Refusals: the verb declined to act (corrupt install state, disallowed
+  // transition, an interrupted uninstall). A refusal may resolve pending writes
+  // left by an earlier crash (the install state is written then), and writes
+  // nothing else: no lifecycle write of this verb started, and any verify
+  // present is not evidence of anything. The CLI maps this to its own exit
+  // code so scripts never read a refusal as success.
   errors: string[];
 }
 
-// A refusal report: nothing staged, nothing written, nothing verified.
+// A refusal report: nothing staged, nothing verified, and nothing written
+// beyond resolving pending writes an earlier crash left (see errors above).
 function refuse(verb: SetupVerb, message: string): SetupReport {
   return {
     verb,
@@ -269,10 +281,18 @@ function onboarding(profile: "personal" | "enterprise" = "personal"): Onboarding
 }
 
 // install (and update: the lifecycle replaces our recorded regions in place).
-export function runSetup(input: SetupInput): SetupReport {
+// `unconfirmedEarlier` is internal: the unconfirmed paths a caller in this
+// module (resume) already resolved in this run, before calling here.
+export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): SetupReport {
   // Refuse a corrupt install state BEFORE staging: acting on the empty
   // fallback state would misread an update as a first install (and the gate,
   // run over a refusal's empty artifact list, would pass vacuously green).
+  // A write a crashed run left pending is resolved first, so every later use
+  // of the prior record sees what actually landed (a corrupt state is left
+  // alone for the refusal below). The paths it could not confirm go to the
+  // lifecycle, which would otherwise find nothing pending and insert there.
+  const resolution = resolvePendingInState(input.statePath, input.root, input.harness);
+  const unconfirmedNow = [...unconfirmedEarlier, ...(resolution?.unconfirmed ?? [])];
   const pre = readState(input.statePath);
   if (pre.corrupt) return refuse("install", corruptStateMessage(input.statePath));
 
@@ -282,6 +302,9 @@ export function runSetup(input: SetupInput): SetupReport {
   // every enterprise artifact through the most common verb). An explicit
   // differing profile refuses; first install defaults personal.
   const priorRec = findInstall(pre.state, input.root, input.harness);
+  // An interrupted uninstall: install or update would lay back down what it
+  // already took out.
+  if (priorRec?.uninstalling) return refuse("install", UNINSTALL_INTERRUPTED);
   const recordedProfile: InstallProfile | undefined = priorRec
     ? (priorRec.profile ?? "personal")
     : undefined;
@@ -648,8 +671,10 @@ export function runSetup(input: SetupInput): SetupReport {
       profile,
       acceptedTools: recordAccepted,
       removeOwned,
+      ...(input.keep ? { keep: input.keep } : {}),
+      ...(unconfirmedNow.length > 0 ? { unconfirmedNow } : {}),
     };
-    const op = lifecycleInstall(payload, input.committedAt, input.statePath);
+    const op = lifecycleInstall(payload, input.committedAt, input.statePath, input.lifecycleTestHooks);
     notes.push(...op.notes);
 
     // What the enterprise removal did, one note per key ("absent" needs none).
@@ -665,7 +690,9 @@ export function runSetup(input: SetupInput): SetupReport {
 
     // Name every MCP server an earlier install wired that is not in the
     // accepted set now (and that the removal above did not handle): the
-    // check never starts it, and the user decides what happens to it.
+    // check never starts it, and the user decides what happens to it. Only
+    // owned keys (keyPaths) are named: a found key (foundKeyPaths) was the
+    // user's before the install, so it is never reported here.
     for (const a of priorRec?.artifacts ?? []) {
       for (const k of a.region.keyPaths ?? []) {
         const name = mcpServerName(k);
@@ -690,6 +717,13 @@ export function runSetup(input: SetupInput): SetupReport {
       if (entry && !entry.standingConflict && owned.some((k) => k.startsWith("hooks"))) {
         notes.push(
           `hook: native SessionStart wired (${input.harness}); launcher at .conduct-platform/hooks (${hookIntent.confidence}).`,
+        );
+        if (input.harness === "codex") notes.push(CODEX_TRUST_NOTE);
+      } else if (entry && !entry.standingConflict && (entry.region.foundKeyPaths ?? []).some((k) => k.startsWith("hooks."))) {
+        // The user's file already held an entry identical to conduct's: it
+        // is theirs (found), and it already runs the launcher.
+        notes.push(
+          "hook: a SessionStart entry identical to conduct's is already in place (yours); launcher at .conduct-platform/hooks.",
         );
         if (input.harness === "codex") notes.push(CODEX_TRUST_NOTE);
       } else if (entry?.standingConflict) {
@@ -725,6 +759,7 @@ export function runSetup(input: SetupInput): SetupReport {
         input.harness,
         { backupDir: backupDirFor(dest, input.harness, input.committedAt, input.statePath) },
         input.statePath,
+        input.lifecycleTestHooks,
       );
       notes.push("verification gate failed; rolled back the install (nothing verified left behind).");
       notes.push(...rb.notes);
@@ -834,6 +869,20 @@ export function runDoctor(input: SetupInput): SetupReport {
           : `standing conflict (uninstall): ${a.path} still holds our content; repair the file, then re-run uninstall`,
       );
     }
+    if (a.kept) notes.push(keptNote(a.path));
+  }
+  // A write a crashed run left pending (doctor changes nothing, so it only
+  // names it), and an uninstall under way: both reach exit code 3.
+  for (const p of rec.pendingWrites ?? []) {
+    notes.push(`interrupted ${p.kind === "remove" ? "removal" : "write"} at ${p.path}; re-run the verb you ran last`);
+    if (!conflicts.includes(p.path)) conflicts.push(p.path);
+  }
+  if (rec.uninstalling) {
+    notes.push(UNINSTALL_INTERRUPTED);
+    for (const a of rec.artifacts) if (!conflicts.includes(a.path)) conflicts.push(a.path);
+    // Every artifact already left the record: the root stands for it, so the
+    // exit code still reads 3.
+    if (conflicts.length === 0) conflicts.push(rec.root);
   }
   // Feed op.conflicts so exitCodeFor's existing mapping catches this (code 3):
   // the file it found was skipped over a conflict, same as install/uninstall.
@@ -855,7 +904,9 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
       // could fail transiently (an MCP handshake on a bad day) and the failure
       // path would roll back a healthy install. Corrupt-aware (a mismatched
       // state can still parse with a stale commitPoint) and conflict-aware
-      // (standing conflicts mean the install is NOT complete).
+      // (standing conflicts mean the install is NOT complete). A write a
+      // crashed run left pending is resolved first.
+      const resolution = resolvePendingInState(input.statePath, input.root, input.harness);
       const pre = readState(input.statePath);
       if (pre.corrupt) return refuse("resume", corruptStateMessage(input.statePath));
       const rec = findInstall(pre.state, input.root, input.harness);
@@ -890,8 +941,25 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
             errors: [],
           };
         }
+      }
+      // An interrupted uninstall: the pending operation is the uninstall. The
+      // same shape as the conflicted-uninstall branch above (exit 3).
+      if (rec?.uninstalling) {
+        const notes = [UNINSTALL_INTERRUPTED];
+        const paths = rec.artifacts.map((a) => a.path);
+        return {
+          verb,
+          op: { record: rec, conflicts: paths.length > 0 ? paths : [rec.root], collisions: [], notes },
+          offers: [],
+          usedFallback: false,
+          onboarding: onboarding(input.profile ?? "personal"),
+          notes,
+          errors: [],
+        };
+      }
+      if (rec && rec.commitPoint) {
         const installPending = rec.artifacts.some((a) => a.standingConflict === "install");
-        if (!installPending) {
+        if (!installPending && !rec.pendingWrites?.length) {
           return {
             verb,
             op: { record: rec, conflicts: [], collisions: [], notes: [] },
@@ -905,14 +973,18 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
         // Install-direction standing conflicts: the repaired files need their
         // content, so fall through to the full pipeline.
       }
-      return { ...runSetup(input), verb };
+      // The paths this resume's resolve could not confirm: runSetup's own
+      // resolve finds nothing pending, so they are handed on.
+      return { ...runSetup(input, resolution?.unconfirmed ?? []), verb };
     }
     case "doctor":
       return runDoctor(input);
     case "uninstall":
     case "rollback": {
       // Refuse a corrupt state before ANY write, including the launcher
-      // removal below: a refused uninstall must truly write nothing.
+      // removal below: a refused uninstall must truly write nothing. A write
+      // a crashed run left pending is resolved first (never on a corrupt state).
+      resolvePendingInState(input.statePath, input.root, input.harness);
       const pre = readState(input.statePath);
       if (pre.corrupt) return refuse(verb, corruptStateMessage(input.statePath));
       // Read-back guard for the launcher: remember the recorded launcher
@@ -935,6 +1007,7 @@ export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
         input.harness,
         { backupDir: backupDirFor(input.root, input.harness, input.committedAt, input.statePath) },
         input.statePath,
+        input.lifecycleTestHooks,
       );
       // Delete the conduct-owned launcher ONLY when the hook entry actually
       // left the settings file: a preserved or conflicted SessionStart that

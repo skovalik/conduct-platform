@@ -1393,3 +1393,464 @@ test("seed: an old second harness's update never empties the index another harne
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---------- Ownership model Task 1: write-ahead ledger entries (Decision 1) ----------
+
+// A crash is a test hook that throws this sentinel. Each crash test first
+// asserts the call threw it: a lifecycle that ignores the hook never throws.
+const CRASH = new Error("simulated crash");
+
+function crashed(run: () => unknown): boolean {
+  try {
+    run();
+  } catch (e) {
+    if (e === CRASH) return true;
+    throw e;
+  }
+  return false;
+}
+
+const AFTER = { afterFileWrite: (): void => { throw CRASH; } };
+const BEFORE = { beforeFileWrite: (): void => { throw CRASH; } };
+
+// New record fields are read through a loose shape, so the red run fails on
+// its assertions, not on a type the record does not have yet.
+type Loose = Record<string, unknown>;
+type LooseEntry = Loose & { path: string; region: Loose };
+
+function looseRecord(statePath: string, harness?: string): (Loose & { artifacts: LooseEntry[] }) | undefined {
+  const inst = readState(statePath).state.installs.find((i) => harness === undefined || i.harness === harness);
+  return inst as unknown as (Loose & { artifacts: LooseEntry[] }) | undefined;
+}
+
+function pendingOf(statePath: string, harness?: string): unknown[] {
+  return (looseRecord(statePath, harness)?.["pendingWrites"] as unknown[] | undefined) ?? [];
+}
+
+function entriesAt(statePath: string, path: string, harness?: string): LooseEntry[] {
+  return (looseRecord(statePath, harness)?.artifacts ?? []).filter((a) => a.path === path);
+}
+
+function occurrences(text: string, needle: string): number {
+  return text.split(needle).length - 1;
+}
+
+test("pending: a crash after an insert's write resumes as conduct's write, with its separator", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, "A", "utf8");
+  assert.equal(crashed(() => install(mdPayload(dir, STUB), DATE, statePath, AFTER)), true, "the crash hook threw");
+  assert.equal(pendingOf(statePath).length, 1, "one pending write after the crash");
+  assert.equal(entriesAt(statePath, p).length, 0, "no entry for the path yet");
+  install(mdPayload(dir, STUB), DATE, statePath);
+  const es = entriesAt(statePath, p);
+  assert.equal(es.length, 1, "one entry");
+  assert.equal(es[0]!.region["separator"], "\n\n", "the insert's separator is kept");
+  assert.equal(pendingOf(statePath).length, 0, "no pending writes");
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), "A", "byte for byte");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pending: a write that never landed is dropped, and the run starts fresh", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, "# Mine\n", "utf8");
+  assert.equal(crashed(() => install(mdPayload(dir, STUB), DATE, statePath, BEFORE)), true, "the crash hook threw");
+  assert.equal(readFileSync(p, "utf8"), "# Mine\n", "the file is unchanged");
+  assert.equal(pendingOf(statePath).length, 1, "one pending write");
+  install(mdPayload(dir, STUB), DATE, statePath);
+  assert.equal(occurrences(readFileSync(p, "utf8"), "@./AGENTS.md"), 1, "the block occurs exactly once");
+  assert.equal(entriesAt(statePath, p).length, 1, "one entry");
+  assert.equal(pendingOf(statePath).length, 0, "no pending writes");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pending: a landed write the user edited before the re-run is a standing conflict, never a second copy", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, "A", "utf8");
+  assert.equal(crashed(() => install(mdPayload(dir), DATE, statePath, AFTER)), true, "the crash hook threw");
+  const edited = readFileSync(p, "utf8").replace("Plan before code.", "Plan before code, my way.");
+  writeFileSync(p, edited, "utf8");
+  const r = install(mdPayload(dir), DATE, statePath);
+  assert.deepEqual(r.conflicts, [p], "the path is a conflict");
+  assert.equal(readFileSync(p, "utf8"), edited, "the re-run leaves the file alone");
+  assert.equal(occurrences(readFileSync(p, "utf8"), "## Operating Rules"), 1, "no second copy");
+  const e = entriesAt(statePath, p)[0]!;
+  assert.equal(e.region["recordedText"], "", "the entry owns nothing");
+  assert.equal(e["standingConflict"], "install");
+  assert.equal(e["unconfirmed"], true);
+  const note = r.notes.find((n) => /could not be confirmed/.test(n));
+  assert.ok(note, JSON.stringify(r.notes));
+  assert.ok(note!.includes('"keep"'), "the note names keep: " + note);
+  // The keep value is the root-relative path as valid JSON, so it can be
+  // pasted into the input as it stands.
+  const keepJson = /"keep": (\[[^\]]*\])/.exec(note!)?.[1];
+  assert.deepEqual(JSON.parse(keepJson ?? "null"), ["CLAUDE.md"], "the keep value parses: " + note);
+  const conflictState = readFileSync(statePath, "utf8");
+
+  // The keep branch: the user keeps the edited copy as theirs.
+  install({ ...mdPayload(dir), keep: ["CLAUDE.md"] } as Payload, DATE, statePath);
+  assert.equal(occurrences(readFileSync(p, "utf8"), "## Operating Rules"), 1, "still one copy");
+  const k = entriesAt(statePath, p)[0]!;
+  assert.equal(k["kept"], true);
+  assert.equal(k["standingConflict"], undefined);
+  assert.equal(k["unconfirmed"], undefined);
+  install(mdPayload(dir), DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), edited, "a later update adds nothing at the path");
+  const u = uninstall(dir, "claude", {}, statePath);
+  assert.deepEqual(u.conflicts, []);
+  assert.equal(readFileSync(p, "utf8"), edited, "uninstall leaves the file byte for byte");
+
+  // The delete branch, from the same state: the user deletes the edited block.
+  writeFileSync(statePath, conflictState, "utf8");
+  writeFileSync(p, "A", "utf8");
+  install(mdPayload(dir), DATE, statePath);
+  assert.equal(occurrences(readFileSync(p, "utf8"), REGION), 1, "conduct's block occurs once");
+  const d = entriesAt(statePath, p)[0]!;
+  assert.equal(d.region["recordedText"], REGION, "owned");
+  assert.equal(d["standingConflict"], undefined);
+  assert.equal(d["unconfirmed"], undefined);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pending: a crash after a config merge resumes with the added keys owned", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, ".mcp.json");
+  const pl = cfgPayload(dir, p, "json", OURS, ["mcpServers.recall"]);
+  assert.equal(crashed(() => install(pl, DATE, statePath, AFTER)), true, "the crash hook threw");
+  assert.equal(pendingOf(statePath).length, 1, "one pending write");
+  install(pl, DATE, statePath);
+  assert.deepEqual(entryFor(statePath, p)!.region.keyPaths, ["mcpServers.recall"]);
+  uninstall(dir, "claude", {}, statePath);
+  assert.ok(!existsSync(p), "uninstall deletes the file conduct created");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pending: an interrupted uninstall finishes on re-run without a false conflict", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, "# Mine\n", "utf8");
+  install(mdPayload(dir, STUB), DATE, statePath);
+  assert.equal(crashed(() => uninstall(dir, "claude", {}, statePath, AFTER)), true, "the crash hook threw");
+  const u = uninstall(dir, "claude", {}, statePath);
+  assert.deepEqual(u.conflicts, [], JSON.stringify(u.notes));
+  assert.equal(readState(statePath).state.installs.length, 0, "the record is gone");
+  assert.equal(readFileSync(p, "utf8"), "# Mine\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pending: an update's replace that crashed resumes with the new text recorded", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, "# Mine\n", "utf8");
+  install(mdPayload(dir, "## R\n\nOne.\n"), DATE, statePath);
+  assert.equal(
+    crashed(() => install(mdPayload(dir, "## R\n\nTwo.\n"), DATE, statePath, AFTER)),
+    true,
+    "the crash hook threw",
+  );
+  install(mdPayload(dir, "## R\n\nTwo.\n"), DATE, statePath);
+  assert.equal(entryFor(statePath, p)!.region.recordedText, "## R\n\nTwo.");
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), "# Mine\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pending: a crash in the removal step resumes without stranding the removal", () => {
+  const { dir, statePath } = tmp();
+  const mcp = join(dir, ".mcp.json");
+  install(mcpPayload(dir, ["serena"]), DATE, statePath);
+  const upd = {
+    ...mcpPayload(dir, []),
+    artifacts: [],
+    removeOwned: [{ path: mcp, keyPaths: ["mcpServers.serena"] }],
+  } as Payload;
+  assert.equal(crashed(() => install(upd, DATE, statePath, AFTER)), true, "the crash hook threw at the delete");
+  install(upd, DATE, statePath);
+  assert.ok(!existsSync(mcp), "the file is gone");
+  const owned = (looseRecord(statePath)?.artifacts ?? []).flatMap((a) => (a.region["keyPaths"] as string[] | undefined) ?? []);
+  assert.ok(!owned.includes("mcpServers.serena"), "no serena in the record");
+  assert.equal(pendingOf(statePath).length, 0, "no pending writes");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pending: a write that never landed, with a user edit before the re-run, is a conflict that owns nothing; resume inserts the block once", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, "# Mine\n", "utf8");
+  assert.equal(crashed(() => install(mdPayload(dir, STUB), DATE, statePath, BEFORE)), true, "the crash hook threw");
+  writeFileSync(p, "# Mine\nAdded line.\n", "utf8");
+  const r = install(mdPayload(dir, STUB), DATE, statePath);
+  const e = entriesAt(statePath, p)[0]!;
+  assert.equal(e["standingConflict"], "install");
+  assert.equal(e.region["recordedText"], "");
+  assert.ok(r.notes.some((n) => /could not be confirmed/.test(n)), JSON.stringify(r.notes));
+  install(mdPayload(dir, STUB), DATE, statePath);
+  assert.equal(occurrences(readFileSync(p, "utf8"), "@./AGENTS.md"), 1, "the block is inserted once");
+  const u = uninstall(dir, "claude", {}, statePath);
+  assert.deepEqual(u.conflicts, []);
+  assert.equal(readFileSync(p, "utf8"), "# Mine\nAdded line.\n", "the user's text, byte for byte");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pending: another install's different block written during the crash window does not make this write landed", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "AGENTS.md");
+  const codexBlock = "# Codex rules\n\nOne.\n";
+  assert.equal(
+    crashed(() => install(mdPayload(dir, codexBlock, "codex", p), DATE, statePath, BEFORE)),
+    true,
+    "the crash hook threw",
+  );
+  install(mdPayload(dir, "# Other rules\n\nTwo.\n", "antigravity", p), DATE, statePath);
+  const before = readFileSync(p, "utf8");
+  install(mdPayload(dir, codexBlock, "codex", p), DATE, statePath);
+  const e = entriesAt(statePath, p, "codex");
+  assert.equal(e.length, 1, "codex has an entry at the path");
+  assert.equal(e[0]!.region["recordedText"], "", "it owns nothing");
+  const u = uninstall(dir, "codex", {}, statePath);
+  assert.deepEqual(u.conflicts, [], JSON.stringify(u.notes));
+  assert.equal(readFileSync(p, "utf8"), before, "the other install's file is left alone");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pending: a config write that never landed does not claim the entry the user added in the window", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, ".mcp.json");
+  const pl = cfgPayload(dir, p, "json", OURS, ["mcpServers.recall"]);
+  assert.equal(crashed(() => install(pl, DATE, statePath, BEFORE)), true, "the crash hook threw");
+  assert.ok(!existsSync(p), "the write never landed");
+  const mine = JSON.stringify({ mcpServers: { recall: { command: "recall-mcp", args: ["--mine"] } } }, null, 2) + "\n";
+  writeFileSync(p, mine, "utf8");
+  install(pl, DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), mine, "the user's recall is kept");
+  assert.deepEqual(entryFor(statePath, p)!.region.keyPaths, []);
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), mine, "the user's file, byte for byte");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pending: a seed whose text is gone after a landed write is an edited index, not an unconfirmed conflict", () => {
+  // The seed existed before the write (an update replacing an unedited seed),
+  // so the write's preSha is not null.
+  const { dir, statePath } = tmp();
+  const p = join(dir, "memory", "MEMORY.md");
+  install(seedPayload(dir), DATE, statePath);
+  assert.equal(crashed(() => install(seedPayload(dir, SEED2), DATE, statePath, AFTER)), true, "the crash hook threw");
+  const edited = editIndex(dir);
+  const r = install(seedPayload(dir, SEED2), DATE, statePath);
+  assert.deepEqual(r.conflicts, [], JSON.stringify(r.notes));
+  assert.ok(r.notes.some((n) => /it is yours now/.test(n)), JSON.stringify(r.notes));
+  const e = entriesAt(statePath, p)[0]!;
+  assert.equal(e["seed"], true);
+  assert.equal(e["unconfirmed"], undefined);
+  assert.equal(e["standingConflict"], undefined);
+  assert.equal(readFileSync(p, "utf8"), edited, "the edited index is left alone");
+  const u = uninstall(dir, "claude", {}, statePath);
+  assert.deepEqual(u.conflicts, []);
+  assert.equal(readFileSync(p, "utf8"), edited, "uninstall keeps the edited index");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pending: an update's replace that never landed, then a user edit outside the block, re-runs as a replace", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, "# Mine\n", "utf8");
+  install(mdPayload(dir, "## R\n\nOne.\n"), DATE, statePath);
+  assert.equal(
+    crashed(() => install(mdPayload(dir, "## R\n\nTwo.\n"), DATE, statePath, BEFORE)),
+    true,
+    "the crash hook threw",
+  );
+  writeFileSync(p, readFileSync(p, "utf8") + "\nUser line.\n", "utf8");
+  const r = install(mdPayload(dir, "## R\n\nTwo.\n"), DATE, statePath);
+  assert.deepEqual(r.conflicts, [], JSON.stringify(r.notes));
+  const after = readFileSync(p, "utf8");
+  assert.equal(occurrences(after, "Two."), 1, "one Two. block: " + JSON.stringify(after));
+  assert.equal(occurrences(after, "One."), 0, "no One.: " + JSON.stringify(after));
+  const e = entriesAt(statePath, p)[0]!;
+  assert.equal(e.region["recordedText"], "## R\n\nTwo.");
+  assert.equal(e.region["separator"], "\n", "the first insert's separator is kept");
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), "# Mine\n\nUser line.\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pending: a seed write into an absent file that never landed does not claim the file the user made", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "memory", "MEMORY.md");
+  assert.equal(crashed(() => install(seedPayload(dir), DATE, statePath, BEFORE)), true, "the crash hook threw");
+  mkdirSync(join(dir, "memory"), { recursive: true });
+  const mine = "# My own index\n";
+  writeFileSync(p, mine, "utf8");
+  install(seedPayload(dir), DATE, statePath);
+  const e = entriesAt(statePath, p)[0];
+  assert.notEqual(e?.["created"], true, "never recorded as a file conduct created: " + JSON.stringify(e));
+  install(seedPayload(dir), DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), mine, "nothing added to the user's file");
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), mine, "the user's file, byte for byte");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------- Ownership model Task 2: content found in place stays the user's (Decisions 2 and 7) ----------
+
+// 2.1's seed: the user's own text around a copy of conduct's block.
+const MINE = "# Mine\n\n" + REGION + "\n\nMore of mine.\n";
+const RECALL = { command: "recall", args: [] as string[] };
+
+function mcpSeed(recall: Record<string, unknown>): string {
+  return JSON.stringify({ mcpServers: { recall, mine: { command: "mine" } } }, null, 4) + "\n";
+}
+
+test("found: a block the user's file already holds stays theirs", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, MINE, "utf8");
+  const r = install(mdPayload(dir), DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), MINE, "install writes nothing");
+  const e = entriesAt(statePath, p)[0];
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), MINE, "uninstall leaves the seed byte for byte");
+  assert.equal(e?.["origin"], "found", JSON.stringify(e));
+  assert.ok(r.notes.some((n) => /already hold conduct's text/.test(n)), JSON.stringify(r.notes));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("found: a file that is exactly conduct's block is kept at uninstall", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  const seed = REGION + "\n";
+  writeFileSync(p, seed, "utf8");
+  install(mdPayload(dir), DATE, statePath);
+  uninstall(dir, "claude", {}, statePath);
+  assert.ok(existsSync(p), "the file stays");
+  assert.equal(readFileSync(p, "utf8"), seed);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("found: an identical MCP entry stays the user's", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, ".mcp.json");
+  const seed = mcpSeed(RECALL);
+  writeFileSync(p, seed, "utf8");
+  const r = install(cfgPayload(dir, p, "json", { mcpServers: { recall: RECALL } }, ["mcpServers.recall"]), DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), seed, "byte-identical after install");
+  const e = entriesAt(statePath, p)[0]!;
+  assert.deepEqual(e.region["keyPaths"], [], "owns nothing");
+  assert.deepEqual(e.region["foundKeyPaths"], ["mcpServers.recall"]);
+  assert.ok(r.notes.some((n) => /1 key\(s\) already in place stay the user's/.test(n)), JSON.stringify(r.notes));
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), seed, "byte-identical after uninstall");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("found: a partial entry is never completed or deleted", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, ".mcp.json");
+  const seed = mcpSeed({ command: "recall" });
+  writeFileSync(p, seed, "utf8");
+  install(cfgPayload(dir, p, "json", { mcpServers: { recall: RECALL } }, ["mcpServers.recall"]), DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), seed, "byte-identical after install");
+  assert.deepEqual(entriesAt(statePath, p)[0]!.region["keyPaths"], [], "owns nothing");
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), seed, "byte-identical after uninstall");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("found: a leaf the user already set stays after uninstall", () => {
+  const { dir, statePath } = tmp();
+  mkdirSync(join(dir, ".claude"));
+  const p = join(dir, ".claude", "settings.json");
+  writeFileSync(p, JSON.stringify({ env: { DISABLE_TELEMETRY: "1" } }, null, 2) + "\n", "utf8");
+  install(
+    cfgPayload(dir, p, "json", { env: { DISABLE_TELEMETRY: "1", X: "1" } }, ["env.DISABLE_TELEMETRY", "env.X"]),
+    DATE,
+    statePath,
+  );
+  assert.deepEqual(JSON.parse(readFileSync(p, "utf8")), { env: { DISABLE_TELEMETRY: "1", X: "1" } });
+  uninstall(dir, "claude", {}, statePath);
+  assert.deepEqual(JSON.parse(readFileSync(p, "utf8")), { env: { DISABLE_TELEMETRY: "1" } }, "only env.X goes");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("found: once the user removes the block, an update writes and owns conduct's block", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, MINE, "utf8");
+  install(mdPayload(dir), DATE, statePath);
+  const userText = "# Mine\n\nMore of mine.\n";
+  writeFileSync(p, userText, "utf8"); // the user deletes the block
+  const u = install(mdPayload(dir), DATE, statePath);
+  assert.ok(u.notes.some((n) => /inserted markdown region/.test(n)), JSON.stringify(u.notes));
+  assert.equal(entriesAt(statePath, p)[0]?.["origin"], "written");
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), userText, "the user's text as it was before the update");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("found: a payload change adds conduct's new block and leaves the user's old copy", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, MINE, "utf8");
+  install(mdPayload(dir), DATE, statePath);
+  const next = REGION + "\n\nMore.";
+  const u = install(mdPayload(dir, next), DATE, statePath);
+  const after = readFileSync(p, "utf8");
+  assert.ok(after.includes(MINE), "the user's copy stays: " + JSON.stringify(after));
+  assert.ok(after.includes(next), "conduct's new block is added: " + JSON.stringify(after));
+  const copyNotes = u.notes.filter((n) => n.startsWith("found: ") && n.includes("hold your copy of conduct's earlier text"));
+  assert.deepEqual(
+    copyNotes,
+    [
+      `found: 1 file(s) hold your copy of conduct's earlier text (${p}); it stays yours, and conduct added its current text beside it. Delete your copy if you no longer want it.`,
+    ],
+    JSON.stringify(u.notes),
+  );
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), MINE);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("guard: a block conduct inserted is still removed at uninstall", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, "# Mine\n", "utf8");
+  install(mdPayload(dir), DATE, statePath);
+  assert.ok(readFileSync(p, "utf8").includes(REGION), "inserted");
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), "# Mine\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("found: a user's identical entry with its keys in another order is found, not put back", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, ".mcp.json");
+  const seed = mcpSeed({ args: [], command: "recall" });
+  writeFileSync(p, seed, "utf8");
+  install(cfgPayload(dir, p, "json", { mcpServers: { recall: RECALL } }, ["mcpServers.recall"]), DATE, statePath);
+  assert.deepEqual(entriesAt(statePath, p)[0]!.region["foundKeyPaths"], ["mcpServers.recall"]);
+  assert.equal(readFileSync(p, "utf8"), seed);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("found: a payload change never rewrites a found value", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, ".mcp.json");
+  const seed = mcpSeed(RECALL);
+  writeFileSync(p, seed, "utf8");
+  install(cfgPayload(dir, p, "json", { mcpServers: { recall: RECALL } }, ["mcpServers.recall"]), DATE, statePath);
+  install(
+    cfgPayload(dir, p, "json", { mcpServers: { recall: { command: "recall", args: ["--new"] } } }, ["mcpServers.recall"]),
+    DATE,
+    statePath,
+  );
+  assert.deepEqual(JSON.parse(readFileSync(p, "utf8")).mcpServers.recall, RECALL, "the user's entry is unchanged");
+  assert.equal(readFileSync(p, "utf8"), seed, "byte-identical");
+  const e = entriesAt(statePath, p)[0]!;
+  assert.ok(!((e.region["keyPaths"] as string[] | undefined) ?? []).includes("mcpServers.recall"), "not owned");
+  assert.ok(!((e.region["foundKeyPaths"] as string[] | undefined) ?? []).includes("mcpServers.recall"), "not found");
+  rmSync(dir, { recursive: true, force: true });
+});
