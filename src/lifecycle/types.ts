@@ -45,6 +45,11 @@ export interface OwnedRegion {
   // its element paths, outermost first. Each is deleted once it ends empty;
   // a parent the user had is never listed, so it is never deleted.
   createdParents?: string[];
+  // markdown, found: set when this install's update waited for another install
+  // that owns conduct's text here and is on an older version (rule (b)). The
+  // canonical hash of that owner's text then; doctor says "waiting" while the
+  // owner still holds it. Absent otherwise.
+  waitingOn?: string;
   hash: string; // sha256 of the canonical owned content, for divergence detection
 }
 
@@ -122,6 +127,10 @@ export interface PendingWrite {
   // The write reads as landed when every added key holds conduct's value and
   // every added element is in the array at its path.
   addedElements?: { path: string; values: unknown[] }[];
+  // Entries of other installs at this root that change with this write: each
+  // replaces that install's entry at its path once the write lands (a takeover's
+  // former owner, now found; a hand-over's receiver, now the owner).
+  others?: { harness: string; artifact: Artifact }[];
 }
 
 // The install profile. Enterprise adds the compliance layer (boundary rules,

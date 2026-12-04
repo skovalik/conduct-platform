@@ -18,7 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { install, uninstall, type Payload } from "./lifecycle.ts";
-import { readState, writeState, SCHEMA_VERSION } from "./install-state.ts";
+import { readState, writeState, SCHEMA_VERSION, corruptStateMessage } from "./install-state.ts";
 import { parse as parseToml } from "smol-toml";
 
 const DATE = "2026-06-16";
@@ -2143,4 +2143,742 @@ test("elements: a release that removes no rule writes no note", () => {
   assert.ok(!up.notes.some((n) => /removed conduct's 0 rule\(s\)/.test(n)), JSON.stringify(up.notes));
   assert.ok(outcomes(up).some((o) => o.path === "permissions.deny"), "the release still has an outcome");
   rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------- Ownership model Task 4: one owner per region, hand-over at uninstall (Decision 3) ----------
+
+// Two installs in one folder: both ship AGENTS.md (the shared rules file).
+function agentsPayload(dir: string, harness: string, region: string = REGION): Payload {
+  return mdPayload(dir, region, harness, join(dir, "AGENTS.md"));
+}
+
+// A config payload for another harness (cfgPayload's harness is claude).
+function cfgFor(harness: string, dir: string, path: string, json: Record<string, unknown>, keyPaths: string[]): Payload {
+  return { ...cfgPayload(dir, path, "json", json, keyPaths), harness };
+}
+
+type Relied = { applies: boolean; pass: boolean; detail: string; notes: string[] };
+
+// Doctor's relied-on check, reached through a dynamic import so the red run
+// fails on its assertion, not on a missing export.
+async function reliedOn(statePath: string, harness: string): Promise<Relied> {
+  const m = (await import("./lifecycle.ts")) as unknown as Record<string, unknown>;
+  const fn = m["reliedOnCheck"] as undefined | ((s: unknown, r: unknown) => Relied);
+  assert.equal(typeof fn, "function", "reliedOnCheck is exported from lifecycle.ts");
+  const { state } = readState(statePath);
+  const rec = state.installs.find((i) => i.harness === harness);
+  assert.ok(rec, `a record for ${harness}`);
+  return fn!(state, rec);
+}
+
+const N1 = "## Operating Rules\n\nPlan first. Check your work.";
+const M2 = "## Operating Rules\n\nAsk before acting. Report what you ran.";
+
+test("shared: uninstalling the install that owns a region hands it to the install that found it", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "AGENTS.md");
+  install(agentsPayload(dir, "codex"), DATE, statePath);
+  install(agentsPayload(dir, "antigravity"), DATE, statePath);
+  const before = readFileSync(p, "utf8");
+  const u = uninstall(dir, "codex", {}, statePath);
+  assert.ok(existsSync(p), "AGENTS.md stays");
+  assert.equal(readFileSync(p, "utf8"), before, "AGENTS.md byte-identical");
+  const e = entriesAt(statePath, p, "antigravity")[0];
+  assert.equal(e?.["origin"], "written", JSON.stringify(e));
+  assert.equal(e?.["created"], true);
+  assert.equal(e?.region["separator"], "");
+  assert.equal(e?.region["recordedText"], REGION);
+  assert.equal(e?.region["foundText"], undefined, "foundText dropped");
+  assert.ok(
+    u.notes.includes(`handed ${p} to the antigravity install, which uses the same content; its uninstall removes it`),
+    JSON.stringify(u.notes),
+  );
+  uninstall(dir, "antigravity", {}, statePath);
+  assert.ok(!existsSync(p), "the last install out removes the file");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("shared: uninstalling the install that found a region leaves it to its owner", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "AGENTS.md");
+  install(agentsPayload(dir, "codex"), DATE, statePath);
+  install(agentsPayload(dir, "antigravity"), DATE, statePath);
+  const before = readFileSync(p, "utf8");
+  uninstall(dir, "antigravity", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), before, "byte-identical after the found install leaves");
+  uninstall(dir, "codex", {}, statePath);
+  assert.ok(!existsSync(p), "the owner's uninstall removes the file");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("an empty file conduct created is removed at uninstall, not skipped as missing", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  install(mdPayload(dir, STUB), DATE, statePath);
+  writeFileSync(p, "", "utf8"); // the user empties the file
+  const u = uninstall(dir, "claude", {}, statePath);
+  assert.ok(!existsSync(p), "the file is gone");
+  assert.ok(u.notes.some((n) => /removed .*created by the install/.test(n)), JSON.stringify(u.notes));
+  assert.deepEqual(u.conflicts, []);
+  assert.equal(readState(statePath).state.installs.length, 0, "the record is gone");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("shared: config keys hand over too", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, ".mcp.json");
+  const json = { mcpServers: { recall: RECALL } };
+  install(cfgFor("codex", dir, p, json, ["mcpServers.recall"]), DATE, statePath);
+  install(cfgFor("gemini", dir, p, json, ["mcpServers.recall"]), DATE, statePath);
+  const g = entriesAt(statePath, p, "gemini")[0]!;
+  assert.deepEqual(g.region["foundKeyPaths"], ["mcpServers.recall"], "the second install records it found");
+  assert.deepEqual(g.region["keyPaths"], []);
+  const u = uninstall(dir, "codex", {}, statePath);
+  assert.ok(existsSync(p), "the file stays");
+  assert.deepEqual(JSON.parse(readFileSync(p, "utf8")).mcpServers?.recall, RECALL, "the entry stays");
+  const g2 = entriesAt(statePath, p, "gemini")[0]!;
+  assert.deepEqual(g2.region["keyPaths"], ["mcpServers.recall"], "gemini owns it now");
+  assert.equal(g2["origin"], "written");
+  assert.ok(!((g2.region["foundKeyPaths"] as string[] | undefined) ?? []).includes("mcpServers.recall"));
+  assert.ok(u.notes.some((n) => n === `handed ${p} to the gemini install, which uses the same content; its uninstall removes it`), JSON.stringify(u.notes));
+  uninstall(dir, "gemini", {}, statePath);
+  assert.ok(!existsSync(p), "the last uninstall removes the entry, and the file conduct created");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("shared: a region is never owned by two installs", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "AGENTS.md");
+  writeFileSync(p, "# Mine\n", "utf8");
+  install(agentsPayload(dir, "codex"), DATE, statePath);
+  install(agentsPayload(dir, "antigravity"), DATE, statePath);
+  const userText = "# Mine\n";
+  writeFileSync(p, userText, "utf8"); // the user deletes the block
+  const a = install(agentsPayload(dir, "antigravity"), DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), userText, "no insert: " + JSON.stringify(a.notes));
+  assert.equal(entriesAt(statePath, p, "antigravity")[0]?.["origin"], "found");
+  const c = install(agentsPayload(dir, "codex"), DATE, statePath);
+  assert.ok(c.notes.includes(`conflict: ${p} (our markdown region was edited)`), JSON.stringify(c.notes));
+  const ua = uninstall(dir, "antigravity", {}, statePath);
+  assert.deepEqual(ua.conflicts, [], "nothing to remove, no conflict");
+  assert.equal(readState(statePath).state.installs.some((i) => i.harness === "antigravity"), false, "the record is gone");
+  const uc = uninstall(dir, "codex", {}, statePath);
+  assert.deepEqual(uc.conflicts, [p]);
+  assert.ok(uc.notes.includes(`conflict: ${p} (our region was edited; left in place)`), JSON.stringify(uc.notes));
+  assert.ok(readState(statePath).state.installs.some((i) => i.harness === "codex"), "codex's record is retained");
+  assert.equal(readFileSync(p, "utf8"), userText, "the user's text as they left it");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("shared: a found install's update on a newer version inserts nothing beside the owner", async () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "AGENTS.md");
+  install(agentsPayload(dir, "codex"), DATE, statePath);
+  install(agentsPayload(dir, "antigravity"), DATE, statePath);
+  const a = install(agentsPayload(dir, "antigravity", N1), DATE, statePath);
+  const text = readFileSync(p, "utf8");
+  assert.equal(occurrences(text, REGION), 1, "one copy, N");
+  assert.ok(!text.includes(N1), "no N+1 beside it");
+  assert.ok(
+    a.notes.includes(`${p}: the codex install owns conduct's text here and is on an older version; update that install`),
+    JSON.stringify(a.notes),
+  );
+  const d1 = await reliedOn(statePath, "antigravity");
+  assert.ok(d1.notes.includes(`${p}: waiting for the codex install to update`), JSON.stringify(d1));
+  install(agentsPayload(dir, "codex", N1), DATE, statePath);
+  const d2 = await reliedOn(statePath, "antigravity");
+  assert.equal(d2.pass, true, JSON.stringify(d2));
+  assert.deepEqual(d2.notes, []);
+  const after = readFileSync(p, "utf8");
+  assert.equal(occurrences(after, N1), 1, "one copy, N+1");
+  assert.ok(!after.includes(REGION));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("an empty file conduct did not create is skipped at uninstall, with no conflict", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, "# Mine\n", "utf8");
+  install(mdPayload(dir, STUB), DATE, statePath);
+  writeFileSync(p, "", "utf8"); // the user empties the file
+  const u = uninstall(dir, "claude", {}, statePath);
+  assert.deepEqual(u.conflicts, []);
+  assert.equal(readState(statePath).state.installs.length, 0, "the record is gone");
+  assert.ok(existsSync(p), "the empty file is kept");
+  assert.equal(readFileSync(p, "utf8"), "");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("shared: config keys hand over to more than one install", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, ".mcp.json");
+  const SERENA = { command: "serena", args: [] as string[] };
+  install(cfgFor("a", dir, p, { mcpServers: { recall: RECALL, serena: SERENA } }, ["mcpServers.recall", "mcpServers.serena"]), DATE, statePath);
+  install(cfgFor("b", dir, p, { mcpServers: { recall: RECALL } }, ["mcpServers.recall"]), DATE, statePath);
+  install(cfgFor("c", dir, p, { mcpServers: { serena: SERENA } }, ["mcpServers.serena"]), DATE, statePath);
+  uninstall(dir, "a", {}, statePath);
+  assert.ok(existsSync(p), "the file stays");
+  const servers = JSON.parse(readFileSync(p, "utf8")).mcpServers;
+  assert.deepEqual(servers?.recall, RECALL, "recall stays");
+  assert.deepEqual(servers?.serena, SERENA, "serena stays");
+  assert.deepEqual(entriesAt(statePath, p, "b")[0]!.region["keyPaths"], ["mcpServers.recall"], "b owns recall");
+  assert.deepEqual(entriesAt(statePath, p, "c")[0]!.region["keyPaths"], ["mcpServers.serena"], "c owns serena");
+  uninstall(dir, "b", {}, statePath);
+  assert.deepEqual(JSON.parse(readFileSync(p, "utf8")).mcpServers, { serena: SERENA }, "b's uninstall removes recall only");
+  uninstall(dir, "c", {}, statePath);
+  assert.ok(!existsSync(p), "the last install out removes the file conduct created");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("rule (b) waits only while the owner is behind", async () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "AGENTS.md");
+  install(agentsPayload(dir, "codex"), DATE, statePath);
+  install(agentsPayload(dir, "antigravity"), DATE, statePath);
+  const b1 = install(agentsPayload(dir, "antigravity", N1), DATE, statePath);
+  assert.ok(!readFileSync(p, "utf8").includes(N1), "no insert");
+  assert.ok(b1.notes.some((n) => /is on an older version/.test(n)), JSON.stringify(b1.notes));
+  install(agentsPayload(dir, "codex", N1), DATE, statePath);
+  const d = await reliedOn(statePath, "antigravity");
+  assert.equal(d.pass, true, JSON.stringify(d));
+  install(agentsPayload(dir, "codex", M2), DATE, statePath); // the owner moves on, past N+1
+  const b2 = install(agentsPayload(dir, "antigravity", N1), DATE, statePath);
+  const text = readFileSync(p, "utf8");
+  assert.ok(text.includes(M2) && text.includes(N1), "the owner has moved: antigravity inserts its own block: " + JSON.stringify(text));
+  assert.ok(b2.notes.some((n) => /inserted markdown region/.test(n)), JSON.stringify(b2.notes));
+  assert.equal(entriesAt(statePath, p, "antigravity")[0]?.["origin"], "written");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("shared: two installs that each own a block converge on one copy once they ship the same text", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "AGENTS.md");
+  install(agentsPayload(dir, "codex"), DATE, statePath);
+  install(agentsPayload(dir, "antigravity"), DATE, statePath);
+  install(agentsPayload(dir, "codex", M2), DATE, statePath);
+  install(agentsPayload(dir, "antigravity", N1), DATE, statePath); // owns N1 beside codex's M2
+  install(agentsPayload(dir, "antigravity", M2), DATE, statePath); // now the same text as codex's
+  const text = readFileSync(p, "utf8");
+  assert.equal(occurrences(text, M2), 1, "one copy of M: " + JSON.stringify(text));
+  assert.ok(!text.includes(N1), "antigravity's old block is out");
+  assert.equal(entriesAt(statePath, p, "antigravity")[0]?.["origin"], "found");
+  uninstall(dir, "antigravity", {}, statePath);
+  uninstall(dir, "codex", {}, statePath);
+  assert.ok(!existsSync(p), "the last install out removes the file");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("shared: a key another install owns is found, never written a second time", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, ".mcp.json");
+  writeFileSync(p, JSON.stringify({ mcpServers: { mine: { command: "mine" } } }, null, 2) + "\n", "utf8");
+  const json = { mcpServers: { recall: RECALL } };
+  install(cfgFor("codex", dir, p, json, ["mcpServers.recall"]), DATE, statePath);
+  const userText = JSON.stringify({ mcpServers: { mine: { command: "mine" } } }, null, 2) + "\n";
+  writeFileSync(p, userText, "utf8"); // the user deletes conduct's entry
+  install(cfgFor("gemini", dir, p, json, ["mcpServers.recall"]), DATE, statePath);
+  assert.equal(readFileSync(p, "utf8"), userText, "nothing written");
+  const g = entriesAt(statePath, p, "gemini")[0]!;
+  assert.deepEqual(g.region["keyPaths"], [], "not owned");
+  assert.deepEqual(g.region["foundKeyPaths"], ["mcpServers.recall"], "found");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const BANNER_BLOCK = "> a banner line\n\n" + REGION;
+
+test("shared: a takeover that crashed after its write resumes with one owner", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "AGENTS.md");
+  install(agentsPayload(dir, "codex"), DATE, statePath);
+  assert.ok(crashed(() => install(agentsPayload(dir, "antigravity", BANNER_BLOCK), DATE, statePath, AFTER)), "crashed");
+  install(agentsPayload(dir, "antigravity", BANNER_BLOCK), DATE, statePath);
+  const text = readFileSync(p, "utf8");
+  assert.equal(occurrences(text, REGION), 1, "one copy: " + JSON.stringify(text));
+  assert.equal(entriesAt(statePath, p, "codex")[0]?.["origin"], "found", "the former owner relies on it");
+  assert.equal(entriesAt(statePath, p, "antigravity")[0]?.region["recordedText"], BANNER_BLOCK);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("shared: a hand-over that crashed after its write finishes on re-run", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "AGENTS.md");
+  install(agentsPayload(dir, "codex"), DATE, statePath);
+  install(agentsPayload(dir, "antigravity", BANNER_BLOCK), DATE, statePath);
+  assert.ok(crashed(() => uninstall(dir, "antigravity", {}, statePath, AFTER)), "crashed");
+  const u = uninstall(dir, "antigravity", {}, statePath);
+  assert.deepEqual(u.conflicts, []);
+  assert.equal(readFileSync(p, "utf8"), REGION + "\n", "only the banner came out");
+  const c = entriesAt(statePath, p, "codex")[0];
+  assert.equal(c?.["origin"], "written", "codex owns it again: " + JSON.stringify(c));
+  assert.equal(c?.region["recordedText"], REGION);
+  assert.equal(readState(statePath).state.installs.some((i) => i.harness === "antigravity"), false);
+  uninstall(dir, "codex", {}, statePath);
+  assert.ok(!existsSync(p));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pending: a promoted write whose block another install owns is found, not owned", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "AGENTS.md");
+  writeFileSync(p, "# Mine\n", "utf8");
+  assert.ok(crashed(() => install(agentsPayload(dir, "antigravity"), DATE, statePath, BEFORE)), "crashed before the write");
+  install(agentsPayload(dir, "codex"), DATE, statePath); // writes and owns the same block in the window
+  const withBlock = readFileSync(p, "utf8");
+  // The next verb is uninstall: its resolve promotes the pending write.
+  const u = uninstall(dir, "antigravity", {}, statePath);
+  assert.deepEqual(u.conflicts, []);
+  assert.equal(readFileSync(p, "utf8"), withBlock, "antigravity relied on codex's block and leaves it");
+  assert.equal(entriesAt(statePath, p, "codex")[0]?.region["recordedText"], REGION, "codex owns it");
+  uninstall(dir, "codex", {}, statePath);
+  assert.equal(readFileSync(p, "utf8"), "# Mine\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// The two-copy state an install before one-owner rules left (fact 32): codex
+// owns the rules, then antigravity (banner) inserted banner plus rules beside
+// them. Built by installing antigravity while codex's record is out of the
+// state, then putting codex's record back.
+function legacyTwoCopies(): { dir: string; statePath: string; p: string } {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "AGENTS.md");
+  install(agentsPayload(dir, "codex"), DATE, statePath);
+  let { state } = readState(statePath);
+  const codexRec = state.installs.find((i) => i.harness === "codex")!;
+  state.installs = state.installs.filter((i) => i !== codexRec);
+  writeState(state, statePath);
+  install(agentsPayload(dir, "antigravity", BANNER_BLOCK), DATE, statePath);
+  ({ state } = readState(statePath));
+  state.installs.unshift(codexRec);
+  writeState(state, statePath);
+  return { dir, statePath, p };
+}
+
+test("shared: the two-copy state from before one-owner rules ends with one copy and no untracked text", () => {
+  const block = (h: string): string => (h === "codex" ? REGION : BANNER_BLOCK);
+  for (const updates of [["codex", "antigravity"], ["antigravity", "codex"]]) {
+    for (const outs of [["antigravity", "codex"], ["codex", "antigravity"]]) {
+      const label = `update ${updates.join(" then ")}, uninstall ${outs.join(" then ")}`;
+      const { dir, statePath, p } = legacyTwoCopies();
+      assert.equal(occurrences(readFileSync(p, "utf8"), REGION), 2, `${label}: the legacy state holds the rules twice`);
+      for (const h of updates) install(agentsPayload(dir, h, block(h)), DATE, statePath);
+      assert.equal(occurrences(readFileSync(p, "utf8"), REGION), 1, `${label}: one copy after both updates: ${JSON.stringify(readFileSync(p, "utf8"))}`);
+      uninstall(dir, outs[0]!, {}, statePath);
+      if (existsSync(p) && readFileSync(p, "utf8").includes(REGION)) {
+        const left = entriesAt(statePath, p, outs[1])[0];
+        assert.ok(
+          String(left?.region["recordedText"] ?? "").includes(REGION),
+          `${label}: the rules left in the file are owned by ${outs[1]}: ${JSON.stringify(left)}`,
+        );
+      }
+      uninstall(dir, outs[1]!, {}, statePath);
+      assert.ok(!existsSync(p), `${label}: the file is gone: ${existsSync(p) ? JSON.stringify(readFileSync(p, "utf8")) : ""}`);
+      assert.equal(readState(statePath).state.installs.length, 0, `${label}: no install left`);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("pending: a promoted config write whose key another install owns records it found", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, ".mcp.json");
+  writeFileSync(p, JSON.stringify({ mcpServers: { mine: { command: "mine" } } }, null, 2) + "\n", "utf8");
+  const json = { mcpServers: { recall: RECALL } };
+  assert.ok(crashed(() => install(cfgFor("gemini", dir, p, json, ["mcpServers.recall"]), DATE, statePath, BEFORE)), "crashed before the write");
+  install(cfgFor("codex", dir, p, json, ["mcpServers.recall"]), DATE, statePath); // the same key, written in the gap
+  install(cfgFor("gemini", dir, p, json, ["mcpServers.recall"]), DATE, statePath);
+  const owners = ["codex", "gemini"].filter((h) =>
+    ((entriesAt(statePath, p, h)[0]?.region["keyPaths"] as string[] | undefined) ?? []).includes("mcpServers.recall"),
+  );
+  assert.deepEqual(owners, ["codex"], "only one install owns the key");
+  assert.deepEqual(entriesAt(statePath, p, "gemini")[0]?.region["foundKeyPaths"], ["mcpServers.recall"]);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("shared: an update never relies on an owner's text the file no longer holds", () => {
+  const { dir, statePath, p } = legacyTwoCopies();
+  const f = readFileSync(p, "utf8");
+  writeFileSync(p, f.slice(0, f.indexOf("> a banner line")).trimEnd() + "\n", "utf8"); // the user deletes antigravity's block
+  install(agentsPayload(dir, "codex"), DATE, statePath);
+  const text = readFileSync(p, "utf8");
+  assert.equal(occurrences(text, REGION), 1, "the rules once: " + JSON.stringify(text));
+  const c = entriesAt(statePath, p, "codex")[0];
+  assert.equal(c?.["origin"], "written", "codex still owns its block: " + JSON.stringify(c));
+  assert.equal(c?.region["recordedText"], REGION);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------- Ownership model Task 5: adopt after a lost state file (Decision 4) ----------
+
+// The payload with `adopt` set, through a cast, so the red run fails on its
+// assertions, not on a type the payload does not have yet.
+function adopting(p: Payload): Payload {
+  return { ...p, adopt: true } as Payload;
+}
+
+function adoptedNote(path: string, what: string): string {
+  return `adopted ${path}: conduct now owns its ${what}, and uninstall removes it`;
+}
+
+test("adopt: after a lost state file, content matching conduct's is conduct's again", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, "# Mine\n", "utf8");
+  install(mdPayload(dir), DATE, statePath);
+  const fresh = join(dir, "fresh-state.json"); // the state file was lost
+  const r = install(adopting(mdPayload(dir)), DATE, fresh);
+  const e = entriesAt(fresh, p)[0];
+  assert.equal(e?.["origin"], "adopted", JSON.stringify(e));
+  assert.equal(e?.region["recordedText"], REGION);
+  assert.equal(e?.region["separator"], undefined, "no separator: uninstall uses the join for such records");
+  assert.equal(e?.["created"], false, "the file holds the user's text too");
+  assert.ok(r.notes.includes(adoptedNote(p, "block")), JSON.stringify(r.notes));
+  assert.ok(!r.notes.some((n) => n.startsWith("found: ")), JSON.stringify(r.notes));
+  uninstall(dir, "claude", {}, fresh);
+  assert.equal(readFileSync(p, "utf8"), "# Mine\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("adopt: without it, a reinstall after a lost state leaves conduct's old content as the user's, and says how to adopt", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, "CLAUDE.md");
+  writeFileSync(p, "# Mine\n", "utf8");
+  install(mdPayload(dir), DATE, statePath);
+  const laid = readFileSync(p, "utf8");
+  const fresh = join(dir, "fresh-state.json");
+  const r = install(mdPayload(dir), DATE, fresh);
+  assert.equal(entriesAt(fresh, p)[0]?.["origin"], "found");
+  assert.ok(r.notes.some((n) => n.startsWith("found: ") && /"adopt": true/.test(n)), JSON.stringify(r.notes));
+  uninstall(dir, "claude", {}, fresh);
+  assert.equal(readFileSync(p, "utf8"), laid, "conduct's old block stays");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("adopt never takes a partial or different entry", () => {
+  for (const [label, recall] of [
+    ["partial", { command: "recall" }],
+    ["different", { command: "recall", args: ["--mine"] }],
+    ["superset", { command: "recall", args: [], env: { MINE: "1" } }],
+  ] as const) {
+    const { dir, statePath } = tmp();
+    const p = join(dir, ".mcp.json");
+    const seed = mcpSeed(recall);
+    writeFileSync(p, seed, "utf8");
+    const r = install(
+      adopting(cfgPayload(dir, p, "json", { mcpServers: { recall: RECALL } }, ["mcpServers.recall"])),
+      DATE,
+      statePath,
+    );
+    assert.equal(readFileSync(p, "utf8"), seed, `${label}: byte-identical after install`);
+    const e = entriesAt(statePath, p)[0]!;
+    assert.deepEqual(e.region["keyPaths"], [], `${label}: owns nothing`);
+    assert.notEqual(e["origin"], "adopted", label);
+    assert.ok(!r.notes.some((n) => n.startsWith("adopted ")), `${label}: ${JSON.stringify(r.notes)}`);
+    uninstall(dir, "claude", {}, statePath);
+    assert.equal(readFileSync(p, "utf8"), seed, `${label}: byte-identical after uninstall`);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the corrupt-state message names adopt", () => {
+  assert.match(corruptStateMessage("/x"), /"adopt": true/);
+});
+
+test("adopt never takes content another install owns", () => {
+  // markdown: codex owns the rules in AGENTS.md
+  {
+    const { dir, statePath } = tmp();
+    const p = join(dir, "AGENTS.md");
+    install(agentsPayload(dir, "codex"), DATE, statePath);
+    const before = readFileSync(p, "utf8");
+    const r = install(adopting(agentsPayload(dir, "antigravity")), DATE, statePath);
+    const a = entriesAt(statePath, p, "antigravity")[0];
+    assert.equal(a?.["origin"], "found", JSON.stringify(a));
+    assert.equal(a?.region["recordedText"], "");
+    assert.equal(entriesAt(statePath, p, "codex")[0]?.region["recordedText"], REGION, "codex still owns it");
+    assert.ok(!r.notes.some((n) => n.startsWith("adopted ")), JSON.stringify(r.notes));
+    const u = uninstall(dir, "codex", {}, statePath);
+    assert.ok(
+      u.notes.includes(`handed ${p} to the antigravity install, which uses the same content; its uninstall removes it`),
+      JSON.stringify(u.notes),
+    );
+    assert.equal(readFileSync(p, "utf8"), before, "byte-identical after the hand-over");
+    uninstall(dir, "antigravity", {}, statePath);
+    assert.ok(!existsSync(p), "the last install out removes the file");
+    rmSync(dir, { recursive: true, force: true });
+  }
+  // config: codex owns a key; another install adopting finds it in place
+  {
+    const { dir, statePath } = tmp();
+    const p = join(dir, ".mcp.json");
+    const json = { mcpServers: { recall: RECALL } };
+    install(cfgFor("codex", dir, p, json, ["mcpServers.recall"]), DATE, statePath);
+    install(adopting(cfgFor("gemini", dir, p, json, ["mcpServers.recall"])), DATE, statePath);
+    const g = entriesAt(statePath, p, "gemini")[0];
+    assert.deepEqual(g?.region["keyPaths"], [], "gemini owns nothing: " + JSON.stringify(g));
+    assert.deepEqual(g?.region["foundKeyPaths"], ["mcpServers.recall"]);
+    assert.equal(g?.["origin"], "found");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("adopt takes an unedited seeded memory index and leaves an edited one", () => {
+  // unedited: adopted, and uninstall deletes the file
+  {
+    const { dir, statePath } = tmp();
+    const p = join(dir, "memory", "MEMORY.md");
+    install(seedPayload(dir), DATE, statePath);
+    rmSync(statePath);
+    const r = install(adopting(seedPayload(dir)), DATE, statePath);
+    const e = seedEntry(statePath, dir) as (ReturnType<typeof seedEntry> & { origin?: string }) | undefined;
+    assert.equal(e?.seed, true, JSON.stringify(e));
+    assert.equal(e?.created, true);
+    assert.equal(e?.origin, "adopted");
+    assert.ok(r.notes.includes(adoptedNote(p, "block")), JSON.stringify(r.notes));
+    uninstall(dir, "claude", {}, statePath);
+    assert.ok(!existsSync(p), "uninstall deletes the adopted index");
+    rmSync(dir, { recursive: true, force: true });
+  }
+  // edited (CONTINUE HERE filled in): recorded nowhere, kept byte for byte
+  {
+    const { dir, statePath } = tmp();
+    const p = join(dir, "memory", "MEMORY.md");
+    install(seedPayload(dir), DATE, statePath);
+    rmSync(statePath);
+    const edited = editIndex(dir);
+    install(adopting(seedPayload(dir)), DATE, statePath);
+    assert.equal(seedEntry(statePath, dir), undefined, "an edited index is recorded nowhere");
+    uninstall(dir, "claude", {}, statePath);
+    assert.equal(readFileSync(p, "utf8"), edited, "kept byte for byte");
+    rmSync(dir, { recursive: true, force: true });
+  }
+  // another install's record owns the index: not adopted
+  {
+    const { dir, statePath } = tmp();
+    install(seedPayload(dir), DATE, statePath);
+    install(adopting(seedPayload(dir, SEED, "codex")), DATE, statePath);
+    assert.equal(seedEntry(statePath, dir, "codex"), undefined, "codex does not adopt claude's index");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("adopt takes rules already in a user's permissions list", () => {
+  const { dir, statePath } = tmp();
+  seedJson(settingsAt(dir), { permissions: { ask: ["Bash(rm:*)", "WebFetch", "WebSearch"] } });
+  const r = install(adopting(elPayload(dir, { permissions: { ask: WEB_RULES } }, ["permissions.ask"])), DATE, statePath);
+  assert.deepEqual(elementsOf(statePath, dir), [
+    { path: "permissions.ask", values: WEB_RULES, declined: [], createdArray: false },
+  ]);
+  const e = entriesAt(statePath, settingsAt(dir))[0];
+  assert.equal(e?.["origin"], "adopted", JSON.stringify(e));
+  assert.equal(e?.["created"], false, "the file holds the user's rule too");
+  assert.ok(r.notes.includes(adoptedNote(settingsAt(dir), "2 key(s)")), JSON.stringify(r.notes));
+  uninstall(dir, "claude", {}, statePath);
+  assert.deepEqual(readSettings(dir).permissions?.["ask"], ["Bash(rm:*)"], "the user's rule stays");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("adopt: an adopted entry stays adopted across later updates", () => {
+  // markdown: an unchanged update, then a replace
+  {
+    const { dir, statePath } = tmp();
+    const p = join(dir, "CLAUDE.md");
+    writeFileSync(p, "# Mine\n", "utf8");
+    install(mdPayload(dir), DATE, statePath);
+    rmSync(statePath);
+    install(adopting(mdPayload(dir)), DATE, statePath);
+    install(mdPayload(dir), DATE, statePath);
+    assert.equal(entriesAt(statePath, p)[0]?.["origin"], "adopted", "unchanged update");
+    install(mdPayload(dir, REGION + "\n\nMore."), DATE, statePath);
+    assert.equal(entriesAt(statePath, p)[0]?.["origin"], "adopted", "replace");
+    uninstall(dir, "claude", {}, statePath);
+    assert.equal(readFileSync(p, "utf8"), "# Mine\n");
+    rmSync(dir, { recursive: true, force: true });
+  }
+  // config: a file holding only adopted keys is created, and goes at uninstall
+  {
+    const { dir, statePath } = tmp();
+    const p = join(dir, ".mcp.json");
+    const cfg = (): Payload => cfgPayload(dir, p, "json", { mcpServers: { recall: RECALL } }, ["mcpServers.recall"]);
+    install(cfg(), DATE, statePath);
+    rmSync(statePath);
+    const r = install(adopting(cfg()), DATE, statePath);
+    const e = entriesAt(statePath, p)[0];
+    assert.deepEqual(e?.region["keyPaths"], ["mcpServers.recall"], JSON.stringify(e));
+    assert.equal(e?.["origin"], "adopted");
+    assert.equal(e?.["created"], true, "the file holds only adopted keys");
+    assert.ok(r.notes.includes(adoptedNote(p, "1 key(s)")), JSON.stringify(r.notes));
+    install(cfg(), DATE, statePath);
+    assert.equal(entriesAt(statePath, p)[0]?.["origin"], "adopted", "update");
+    uninstall(dir, "claude", {}, statePath);
+    assert.ok(!existsSync(p), "no {} husk");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("adopt never takes a block that runs into the user's own text on the same line", () => {
+  for (const [label, text] of [
+    ["after", "# Mine\n\n" + REGION + " And my own clause.\n"],
+    ["before", "# Mine\n\nMy intro: " + REGION + "\n"],
+  ] as const) {
+    const { dir, statePath } = tmp();
+    const p = join(dir, "CLAUDE.md");
+    writeFileSync(p, text, "utf8");
+    const r = install(adopting(mdPayload(dir)), DATE, statePath);
+    const e = entriesAt(statePath, p)[0];
+    assert.equal(e?.["origin"], "found", `${label}: ${JSON.stringify(e)}`);
+    assert.ok(!r.notes.some((n) => n.startsWith("adopted ")), `${label}: ${JSON.stringify(r.notes)}`);
+    uninstall(dir, "claude", {}, statePath);
+    assert.equal(readFileSync(p, "utf8"), text, `${label}: the user's line stays whole`);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("adopt converts an existing found entry, markdown and config", () => {
+  {
+    const { dir, statePath } = tmp();
+    const p = join(dir, "CLAUDE.md");
+    writeFileSync(p, "# Mine\n\n" + REGION + "\n", "utf8");
+    install(mdPayload(dir), DATE, statePath);
+    assert.equal(entriesAt(statePath, p)[0]?.["origin"], "found", "found first");
+    const r = install(adopting(mdPayload(dir)), DATE, statePath);
+    const e = entriesAt(statePath, p)[0];
+    assert.equal(e?.["origin"], "adopted", JSON.stringify(e));
+    assert.equal(e?.region["recordedText"], REGION);
+    assert.equal(e?.region["foundText"], undefined, "no longer found");
+    assert.ok(r.notes.includes(adoptedNote(p, "block")), JSON.stringify(r.notes));
+    uninstall(dir, "claude", {}, statePath);
+    assert.equal(readFileSync(p, "utf8"), "# Mine\n");
+    rmSync(dir, { recursive: true, force: true });
+  }
+  {
+    const { dir, statePath } = tmp();
+    const p = join(dir, ".mcp.json");
+    writeFileSync(p, mcpSeed(RECALL), "utf8"); // recall and the user's own "mine"
+    const cfg = (): Payload => cfgPayload(dir, p, "json", { mcpServers: { recall: RECALL } }, ["mcpServers.recall"]);
+    install(cfg(), DATE, statePath);
+    assert.deepEqual(entriesAt(statePath, p)[0]?.region["foundKeyPaths"], ["mcpServers.recall"], "found first");
+    install(adopting(cfg()), DATE, statePath);
+    const e = entriesAt(statePath, p)[0];
+    assert.deepEqual(e?.region["keyPaths"], ["mcpServers.recall"], JSON.stringify(e));
+    assert.equal(e?.region["foundKeyPaths"], undefined);
+    assert.equal(e?.["origin"], "adopted");
+    assert.equal(e?.["created"], false, "the file holds the user's server too");
+    uninstall(dir, "claude", {}, statePath);
+    assert.deepEqual(JSON.parse(readFileSync(p, "utf8")), { mcpServers: { mine: { command: "mine" } } });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("adopt: a file holding only what the entry owns, adopted keys and keys it added, is created", () => {
+  const { dir, statePath } = tmp();
+  const p = join(dir, ".mcp.json");
+  writeFileSync(p, JSON.stringify({ mcpServers: { recall: RECALL } }, null, 2) + "\n", "utf8");
+  const ctx = { command: "ctx", args: [] as string[] };
+  const cfg = (): Payload =>
+    cfgPayload(dir, p, "json", { mcpServers: { recall: RECALL, ctx } }, ["mcpServers.recall", "mcpServers.ctx"]);
+  install(cfg(), DATE, statePath); // recall found, ctx added and owned; the file existed
+  install(adopting(cfg()), DATE, statePath);
+  const e = entriesAt(statePath, p)[0];
+  assert.deepEqual(e?.region["keyPaths"], ["mcpServers.ctx", "mcpServers.recall"], JSON.stringify(e));
+  assert.equal(e?.["created"], true, "the file holds only this entry's content");
+  uninstall(dir, "claude", {}, statePath);
+  assert.ok(!existsSync(p), "no {} husk");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("shared: without adopt, a block the file already holds around another install's text stays found", () => {
+  for (const firstOut of ["antigravity", "codex"] as const) {
+    const { dir, statePath } = tmp();
+    const p = join(dir, "AGENTS.md");
+    install(agentsPayload(dir, "codex"), DATE, statePath); // codex creates the file and owns REGION
+    writeFileSync(p, "> a banner line\n\n" + readFileSync(p, "utf8"), "utf8"); // the file now holds BANNER_BLOCK whole
+    const laid = readFileSync(p, "utf8");
+    assert.equal(laid, BANNER_BLOCK + "\n");
+    const r = install(agentsPayload(dir, "antigravity", BANNER_BLOCK), DATE, statePath); // no adopt
+    assert.equal(readFileSync(p, "utf8"), laid, `${firstOut}: bytes unchanged (no write)`);
+    const a = entriesAt(statePath, p, "antigravity")[0];
+    assert.equal(a?.["origin"], "found", `${firstOut}: ${JSON.stringify(a)}`);
+    assert.equal(a?.region["recordedText"], "", "owns nothing");
+    assert.equal(a?.region["foundText"], BANNER_BLOCK);
+    const c = entriesAt(statePath, p, "codex")[0];
+    assert.equal(c?.["origin"], "written", `${firstOut}: codex keeps owning its text: ${JSON.stringify(c)}`);
+    assert.equal(c?.region["recordedText"], REGION);
+    assert.ok(!r.notes.some((n) => /took over/.test(n)), JSON.stringify(r.notes));
+    uninstall(dir, firstOut, {}, statePath);
+    uninstall(dir, firstOut === "codex" ? "antigravity" : "codex", {}, statePath);
+    // codex removes only its own text; the banner line was found, so it stays.
+    assert.equal(readFileSync(p, "utf8"), "> a banner line\n\n", `${firstOut} out first`);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("adopt takes over a block the file holds around another install's text only on lines of its own", () => {
+  // on lines of its own: taken over in place, with the in-place note
+  {
+    const { dir, statePath } = tmp();
+    const p = join(dir, "AGENTS.md");
+    writeFileSync(p, BANNER_BLOCK + "\n", "utf8");
+    install(adopting(agentsPayload(dir, "codex")), DATE, statePath); // codex adopts REGION inside the banner block
+    const r = install(adopting(agentsPayload(dir, "antigravity", BANNER_BLOCK)), DATE, statePath);
+    assert.equal(readFileSync(p, "utf8"), BANNER_BLOCK + "\n", "no write");
+    assert.equal(entriesAt(statePath, p, "antigravity")[0]?.["origin"], "adopted");
+    assert.equal(entriesAt(statePath, p, "codex")[0]?.["origin"], "found");
+    assert.ok(
+      r.notes.includes(`${p}: took over conduct's text from the codex install; that install now relies on it`),
+      JSON.stringify(r.notes),
+    );
+    uninstall(dir, "antigravity", {}, statePath);
+    uninstall(dir, "codex", {}, statePath);
+    assert.ok(!existsSync(p), "the file is gone");
+    rmSync(dir, { recursive: true, force: true });
+  }
+  // mid-line: the block shares its first line with the user's text, so it stays found
+  for (const firstOut of ["antigravity", "codex"] as const) {
+    const { dir, statePath } = tmp();
+    const p = join(dir, "AGENTS.md");
+    const text = "# Mine\n\nMy intro: " + BANNER_BLOCK + "\n";
+    writeFileSync(p, text, "utf8");
+    install(adopting(agentsPayload(dir, "codex")), DATE, statePath);
+    const r = install(adopting(agentsPayload(dir, "antigravity", BANNER_BLOCK)), DATE, statePath);
+    assert.equal(readFileSync(p, "utf8"), text, `${firstOut}: nothing inserted`);
+    const a = entriesAt(statePath, p, "antigravity")[0];
+    assert.equal(a?.["origin"], "found", `${firstOut}: ${JSON.stringify(a)}`);
+    assert.equal(a?.region["recordedText"], "");
+    assert.ok(!r.notes.some((n) => /took over|^adopted /.test(n)), JSON.stringify(r.notes));
+    uninstall(dir, firstOut, {}, statePath);
+    uninstall(dir, firstOut === "codex" ? "antigravity" : "codex", {}, statePath);
+    // codex's adopted REGION stood on its own lines and goes; the user's line stays whole.
+    assert.equal(readFileSync(p, "utf8"), "# Mine\n\nMy intro: > a banner line\n", `${firstOut} out first`);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a key check never changes the payload or any install's saved values", () => {
+  // adopt over a superset: the payload and the found entry's recorded value stay conduct's
+  {
+    const { dir, statePath } = tmp();
+    const p = join(dir, ".mcp.json");
+    writeFileSync(p, JSON.stringify({ mcpServers: { recall: { command: "recall", args: [], env: { MINE: "1" } } } }, null, 2) + "\n", "utf8");
+    const pl = adopting(cfgPayload(dir, p, "json", { mcpServers: { recall: { command: "recall", args: [] } } }, ["mcpServers.recall"]));
+    const json = JSON.stringify(pl.artifacts[0]!.json);
+    install(pl, DATE, statePath);
+    assert.equal(JSON.stringify(pl.artifacts[0]!.json), json, "the payload is unchanged");
+    assert.deepEqual(entriesAt(statePath, p)[0]?.region["recordedJson"], { mcpServers: { recall: { command: "recall", args: [] } } });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("rule (a)'s key check leaves another install's saved values as they were", () => {
+  {
+    const { dir, statePath } = tmp();
+    const p = join(dir, ".mcp.json");
+    const codexJson = { mcpServers: { recall: { command: "recall", args: [] } } };
+    install(cfgFor("codex", dir, p, codexJson, ["mcpServers.recall"]), DATE, statePath);
+    const saved = JSON.stringify(entriesAt(statePath, p, "codex")[0]?.region["recordedJson"]);
+    rmSync(p); // the key is gone from disk, so gemini's install runs the owned-elsewhere check
+    const geminiJson = { mcpServers: { recall: { command: "recall", args: [], env: { X: "1" } } } };
+    install(cfgFor("gemini", dir, p, geminiJson, ["mcpServers.recall"]), DATE, statePath);
+    assert.equal(JSON.stringify(entriesAt(statePath, p, "codex")[0]?.region["recordedJson"]), saved, "codex's saved value is unchanged");
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

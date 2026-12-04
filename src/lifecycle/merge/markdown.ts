@@ -98,15 +98,18 @@ export function upsertMarkdownRegion(
 // region and puts back one line break in the style of the text before it:
 // nothing before gives the text after; nothing after gives the text before
 // plus one break; otherwise before, two breaks, after.
+// `from`: the occurrence at or after this index (default the first), for a
+// caller that must skip a copy of the text lying inside another region.
 export function removeMarkdownRegion(
   existing: string,
   recordedText: string,
   separator?: string,
+  from = 0,
 ): RegionResult {
   // An entry that never recorded a region (a first-install conflict) owns no
   // text in the file, so the file stays exactly as it is.
   if (recordedText === "") return { merged: existing, status: "removed" };
-  const idx = existing.indexOf(recordedText);
+  const idx = existing.indexOf(recordedText, from);
   if (idx === -1) return { merged: existing, status: "conflict" };
   let before = existing.slice(0, idx);
   let after = existing.slice(idx + recordedText.length);

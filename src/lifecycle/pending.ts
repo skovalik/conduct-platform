@@ -10,7 +10,24 @@ import { parse as parseToml } from "smol-toml";
 import type { Artifact, InstallRecord, InstallState, PendingWrite } from "./types.ts";
 import { sha256, hashCanonical } from "./hash.ts";
 import { readState, writeState, findInstall, upsertInstall } from "./install-state.ts";
-import { deepMergeRecorded, isPlainObject, valueAtPath, type Json } from "./merge/deep-merge.ts";
+import { isPlainObject, valueAtPath, type Json } from "./merge/deep-merge.ts";
+// A cycle with lifecycle.ts, which imports this module: only function
+// declarations cross it, and neither module calls the other at load time.
+import { ownersAt, ownsContent } from "./lifecycle.ts";
+
+// Does another install at this root own key `k` of this config entry's file,
+// with a recorded value equal to this entry's (both ways)?
+function keyOwnedElsewhere(state: InstallState, rec: InstallRecord, art: Artifact, k: string): boolean {
+  const ours = art.region.recordedJson;
+  if (!ours) return false;
+  return ownersAt(state, rec.root, rec.harness, art.path).some(
+    (o) =>
+      (o.artifact.region.keyPaths ?? []).includes(k) &&
+      !!o.artifact.region.recordedJson &&
+      objectHolds(o.artifact.region.recordedJson, ours, [k]) &&
+      objectHolds(ours, o.artifact.region.recordedJson, [k]),
+  );
+}
 
 // The one message every verb and doctor uses for a record that holds
 // `uninstalling`.
@@ -56,6 +73,16 @@ function upsertEntry(rec: InstallRecord, art: Artifact): void {
   else rec.artifacts.push(art);
 }
 
+// The other installs' entries a landed write carries (PendingWrite.others):
+// each replaces that install's entry at its path. An install that has left
+// the state since is skipped.
+function applyOthers(state: InstallState, root: string, others: PendingWrite["others"]): void {
+  for (const o of others ?? []) {
+    const inst = findInstall(state, root, o.harness);
+    if (inst) upsertEntry(inst, o.artifact);
+  }
+}
+
 // The file's exact bytes now, as text; null when it does not exist.
 function readNow(path: string): string | null {
   try {
@@ -86,15 +113,37 @@ function configHolds(text: string, format: Artifact["format"], recorded: Json, k
   } catch {
     return false;
   }
-  if (!isPlainObject(obj)) return false;
+  return isPlainObject(obj) && objectHolds(obj, recorded, keys);
+}
+
+// The same test on a parsed object: does `obj` hold `recorded`'s value at each
+// key (a merge of it would add, replace and collide nothing)? Read-only: it
+// never changes either argument. (A merge into `obj` would copy `recorded`'s
+// extra keys into it, and callers pass a payload or another install's saved
+// record here.)
+export function objectHolds(obj: Json, recorded: Json, keys: string[]): boolean {
   for (const k of keys) {
     const want = valueAtPath(recorded, k);
     if (want === undefined) return false;
     const src: Json = {};
     setAt(src, k, want);
-    const out = { added: [] as string[], replaced: [] as string[], collisions: [] as string[] };
-    deepMergeRecorded(obj, src, undefined, "", out);
-    if (out.added.length || out.replaced.length || out.collisions.length) return false;
+    if (!holdsAll(obj, src)) return false;
+  }
+  return true;
+}
+
+// deepMergeRecorded's test with no record, without the merge: every key of
+// `source` is in `target`, recursing where both are objects, and every other
+// value is equal by JSON.stringify.
+function holdsAll(target: Json, source: Json): boolean {
+  for (const k of Object.keys(source)) {
+    const sv = source[k];
+    const tv = target[k];
+    if (isPlainObject(sv) && isPlainObject(tv)) {
+      if (!holdsAll(tv, sv)) return false;
+    } else if (!(k in target) || JSON.stringify(tv) !== JSON.stringify(sv)) {
+      return false;
+    }
   }
   return true;
 }
@@ -146,6 +195,7 @@ export function resolvePendingWrites(state: InstallState, rec: InstallRecord): P
     if (pw.kind === "remove") {
       if (nowSha === pw.postSha) {
         rec.artifacts = rec.artifacts.filter((a) => a.path !== pw.path);
+        applyOthers(state, rec.root, pw.others); // a hand-over's receiver
         out.removed.push(pw.path);
       } else {
         out.dropped.push(pw.path); // the entry stays; the verb judges the file as it is now
@@ -175,7 +225,38 @@ export function resolvePendingWrites(state: InstallState, rec: InstallRecord): P
         configHasElements(text, art.format, elements);
     }
     if (landed) {
-      upsertEntry(rec, art);
+      // The one-owner rule (a): another install at this root already owns
+      // this block, or text that contains it, so the promoted entry relies on
+      // that install's text and owns none of it.
+      const block = art.format === "markdown" && !art.seed ? art.region.recordedText ?? "" : "";
+      const holder =
+        block !== "" ? ownersAt(state, rec.root, rec.harness, pw.path).find((o) => (o.artifact.region.recordedText ?? "").includes(block)) : undefined;
+      // For config, per key: an owned key another install at this root owns
+      // with an equal recorded value moves to foundKeyPaths, as install's own
+      // rule (a) for keys records it.
+      const ownedElsewhere =
+        art.format === "markdown" ? [] : (art.region.keyPaths ?? []).filter((k) => keyOwnedElsewhere(state, rec, art, k));
+      if (holder) {
+        upsertEntry(rec, {
+          ...art,
+          region: { format: "markdown", recordedText: "", foundText: block, hash: art.region.hash },
+          created: false,
+          origin: "found",
+        });
+      } else if (ownedElsewhere.length > 0) {
+        const region: Artifact["region"] = {
+          ...art.region,
+          keyPaths: (art.region.keyPaths ?? []).filter((k) => !ownedElsewhere.includes(k)),
+          foundKeyPaths: [...(art.region.foundKeyPaths ?? []), ...ownedElsewhere],
+        };
+        const entry: Artifact = { ...art, region };
+        if (!ownsContent(entry)) entry.origin = "found";
+        upsertEntry(rec, entry);
+        applyOthers(state, rec.root, pw.others);
+      } else {
+        upsertEntry(rec, art);
+        applyOthers(state, rec.root, pw.others); // a takeover's former owner
+      }
       out.promoted.push(pw.path);
     } else if (art.format !== "markdown") {
       // Not landed: the re-run merges into the file as it is, so a key the
@@ -242,8 +323,10 @@ export function resolvePendingInState(
 //   1. intent: append `pending` to the record and write the state;
 //   2. write: run `act` (the file write or delete);
 //   3. record: record the entry (kind "write") or take it out (kind "remove"),
-//      drop `pending`, and write the state.
-// A crash after 1 leaves the pending write for the next run to resolve. The
+//      set the other installs' entries `pending.others` carries, drop
+//      `pending`, and write the state (one atomic write for all of it).
+// A crash after 1 leaves the pending write for the next run to resolve; the
+// resolver applies `others` only when the write landed. The
 // hashes in `pending` are raw sha256 of the exact bytes, never canonical: a
 // whitespace-only difference must not read as "landed". `act` may return
 // fields read back after the write (the verified hash) to merge into the entry.
@@ -268,6 +351,7 @@ export function ledgeredWrite(
   } else if (pending.artifact) {
     upsertEntry(rec, { ...pending.artifact, ...(readBack ?? {}) });
   }
+  applyOthers(state, rec.root, pending.others);
   rec.pendingWrites = (rec.pendingWrites ?? []).filter((p) => p !== pending);
   if (rec.pendingWrites.length === 0) delete rec.pendingWrites;
   upsertInstall(state, rec);

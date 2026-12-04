@@ -14,6 +14,7 @@ export interface ElementMergeResult {
   added: unknown[];
   dropped: unknown[];
   found: unknown[];
+  adopted: unknown[]; // desired values already present, owned through opts.adopt
   userRemoved: unknown[];
   collision: boolean; // the path, or a parent on the way, holds something other than an array or object
   createdParents: string[]; // the parent objects this call created, outermost first
@@ -72,7 +73,9 @@ function depth(path: string): number {
 //   still desired but gone from disk is the user's removal (declined, reported
 //   once in userRemoved); a declined element is never added, and one the user
 //   put back is found; any other desired element present is found (the
-//   user's), or owned with opts.adopt; the rest are appended and owned.
+//   user's), or owned with opts.adopt (adopted) unless another install at
+//   this root owns it (opts.ownedElsewhere: it stays found); the rest are
+//   appended and owned.
 // - desired [] releases the path: every owned value still present is removed,
 //   declined empties, and a created array that ends empty is deleted. Parents
 //   are never touched here (see pruneCreatedParents).
@@ -81,17 +84,20 @@ export function mergeElements(
   path: string,
   desired: unknown[],
   prior: OwnedElements | undefined,
-  opts: { adopt?: boolean } = {},
+  opts: { adopt?: boolean; ownedElsewhere?: unknown[] } = {},
 ): ElementMergeResult {
   const res: ElementMergeResult = {
     owned: undefined,
     added: [],
     dropped: [],
     found: [],
+    adopted: [],
     userRemoved: [],
     collision: false,
     createdParents: [],
   };
+  // Adopt takes a present value only while no other install owns it (rule (a)).
+  const adoptable = (v: unknown): boolean => !!opts.adopt && !has(opts.ownedElsewhere ?? [], v);
   const parts = path.split(".");
   const want = unique(desired);
   const w = walk(obj, parts);
@@ -155,8 +161,9 @@ export function mergeElements(
     const present = has(current, v);
     if (has(declined, v)) {
       // Never added back. One the user put back is theirs, unless adopted.
-      if (present && opts.adopt) {
+      if (present && adoptable(v)) {
         values.push(v);
+        res.adopted.push(v);
         declined = declined.filter((d) => keyOf(d) !== keyOf(v));
       } else if (present) {
         res.found.push(v);
@@ -164,9 +171,12 @@ export function mergeElements(
       continue;
     }
     if (present) {
-      // Task 4 adds: unless another install at this root owns it.
-      if (opts.adopt) values.push(v);
-      else res.found.push(v);
+      if (adoptable(v)) {
+        values.push(v);
+        res.adopted.push(v);
+      } else {
+        res.found.push(v);
+      }
       continue;
     }
     current.push(v);

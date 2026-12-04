@@ -260,3 +260,21 @@ test("elements: desired [] releases the path", async () => {
   pruneCreatedParents(ours, ["permissions"]);
   assert.deepEqual(ours, {}, "a created parent that ends empty is deleted");
 });
+
+// ---------- Ownership model Task 5: adopt, and rule (a) for elements ----------
+
+test("elements: adopt owns a desired rule already present, unless another install owns it", async () => {
+  const { mergeElements } = await el();
+  const obj: Record<string, unknown> = { permissions: { ask: ["Bash(rm:*)", "WebFetch", "WebSearch"] } };
+  // Options and result fields reached through casts, so the red run fails on
+  // its assertions, not on a type.
+  const opts = { adopt: true, ownedElsewhere: ["WebSearch"] } as { adopt: boolean };
+  const r = mergeElements(obj, "permissions.ask", WEB, undefined, opts) as ReturnType<typeof mergeElements> & {
+    adopted?: unknown[];
+  };
+  assert.deepEqual(r.adopted, ["WebFetch"]);
+  assert.deepEqual(r.found, ["WebSearch"], "another install's rule stays found");
+  assert.deepEqual(r.added, []);
+  assert.deepEqual(r.owned, { path: "permissions.ask", values: ["WebFetch"], declined: [], createdArray: false });
+  assert.deepEqual(obj, { permissions: { ask: ["Bash(rm:*)", "WebFetch", "WebSearch"] } }, "nothing written");
+});

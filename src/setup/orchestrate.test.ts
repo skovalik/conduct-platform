@@ -1581,3 +1581,300 @@ test("hook: on Codex, an identical SessionStart entry already in place is follow
   assert.equal(r.notes[inPlace + 1], CODEX_TRUST_NOTE, "the trust note follows the in-place note");
   rmSync(dest, { recursive: true, force: true });
 });
+
+// --- ownership model Task 4: one owner per shared region, hand-over at uninstall, doctor's relied-on check ---
+
+function sharedBase(dest: string, harness: string, extra: Record<string, unknown> = {}) {
+  return {
+    root: dest, scope: "project" as const, harness, tokenMap: TOKENS, tiers: ["core" as const],
+    acceptedTools: [], committedAt: "2026-06-16", packageRoot: REPO, statePath: join(dest, "_state.json"),
+    emitRunner: FAIL_RUNNER, verifyMcp: false, ...extra,
+  };
+}
+
+function filesUnder(dir: string, acc: string[] = []): string[] {
+  if (!existsSync(dir)) return acc;
+  for (const e of readdirSync(dir)) {
+    const p = join(dir, e);
+    if (statSync(p).isDirectory()) filesUnder(p, acc);
+    else acc.push(p);
+  }
+  return acc;
+}
+
+function count(text: string, needle: string): number {
+  return text.split(needle).length - 1;
+}
+
+function entryOf(statePath: string, harness: string, path: string): Record<string, unknown> & { region: Record<string, unknown> } {
+  const rec = readState(statePath).state.installs.find((i) => i.harness === harness);
+  return rec?.artifacts.find((a) => a.path === path) as unknown as Record<string, unknown> & { region: Record<string, unknown> };
+}
+
+function reliedNotes(notes: string[]): string[] {
+  return notes.filter((n) => /install owns conduct's text here|waiting for the .* install to update/.test(n));
+}
+
+test("two harnesses in one folder keep AGENTS.md and memory whole until the last one goes", () => {
+  const cases: Array<{ firstOut: string; lastOut: string; editIndex: boolean }> = [
+    { firstOut: "antigravity", lastOut: "codex", editIndex: false },
+    { firstOut: "codex", lastOut: "antigravity", editIndex: false },
+    { firstOut: "codex", lastOut: "antigravity", editIndex: true },
+  ];
+  for (const c of cases) {
+    const label = `${c.firstOut} out first${c.editIndex ? ", index edited" : ""}`;
+    const dest = destDir();
+    const agents = join(dest, "AGENTS.md");
+    const memory = join(dest, "memory");
+    const index = join(memory, "MEMORY.md");
+    runSetup(sharedBase(dest, "codex"));
+    runSetup(sharedBase(dest, "antigravity"));
+    if (c.editIndex) writeFileSync(index, readFileSync(index, "utf8") + "\n- my own note\n", "utf8");
+    const agentsBefore = readFileSync(agents, "utf8");
+    const indexBefore = readFileSync(index, "utf8");
+    const memBefore = new Map(filesUnder(memory).filter((f) => f !== index).map((f) => [f, readFileSync(f, "utf8")]));
+    assert.ok(memBefore.size > 0, `${label}: memory files laid`);
+
+    const u1 = runVerb("uninstall", sharedBase(dest, c.firstOut));
+    assert.deepEqual(u1.op?.conflicts, [], `${label}: no conflict`);
+    assert.ok(existsSync(agents), `${label}: AGENTS.md stays`);
+    assert.equal(readFileSync(agents, "utf8"), agentsBefore, `${label}: AGENTS.md byte-identical`);
+    for (const [f, text] of memBefore) {
+      assert.ok(existsSync(f), `${label}: ${f} stays`);
+      assert.equal(readFileSync(f, "utf8"), text, `${label}: ${f} whole`);
+    }
+    for (const f of filesUnder(memory)) assert.notEqual(readFileSync(f, "utf8"), "", `${label}: ${f} is not empty`);
+    if (c.firstOut === "codex" && !c.editIndex) {
+      assert.ok(!existsSync(index), `${label}: the unedited index goes with the install that seeded it`);
+    } else {
+      assert.equal(readFileSync(index, "utf8"), indexBefore, `${label}: the index stays`);
+    }
+
+    runVerb("uninstall", sharedBase(dest, c.lastOut));
+    assert.ok(!existsSync(agents), `${label}: AGENTS.md is gone`);
+    if (c.editIndex) {
+      assert.deepEqual(filesUnder(memory), [index], `${label}: only the user's edited index stays`);
+    } else {
+      assert.ok(!existsSync(memory), `${label}: memory/ is gone: ${JSON.stringify(filesUnder(memory))}`);
+    }
+    rmSync(dest, { recursive: true, force: true });
+  }
+});
+
+test("doctor names the repair that works for found content that is gone", () => {
+  // (i) the owner's text was edited
+  {
+    const dest = destDir();
+    const agents = join(dest, "AGENTS.md");
+    runSetup(sharedBase(dest, "codex"));
+    runSetup(sharedBase(dest, "antigravity"));
+    writeFileSync(agents, readFileSync(agents, "utf8").replace("Plan before code", "Plan before code, always"), "utf8");
+    const doc = runVerb("doctor", sharedBase(dest, "antigravity"));
+    const check = doc.verify?.checks.find((x) => x.name === "relied-on-content-present");
+    assert.ok(check?.pass, "the check passes: " + JSON.stringify(check));
+    assert.ok(
+      doc.notes.includes(
+        `${agents}: the codex install owns conduct's text here, and it is not the text this install expects: one of the two installs is on another version, or the text was edited. Run update for both installs; an edit then shows up as a conflict in that install's update.`,
+      ),
+      JSON.stringify(reliedNotes(doc.notes)),
+    );
+    const cu = runVerb("update", sharedBase(dest, "codex"));
+    assert.ok(cu.notes.includes(`conflict: ${agents} (our markdown region was edited)`), JSON.stringify(cu.notes.filter((n) => /conflict/.test(n))));
+    rmSync(dest, { recursive: true, force: true });
+  }
+  // (ii) found with no owner (a reinstall after a lost state), and the user deleted the block
+  {
+    const dest = destDir();
+    const statePath = join(dest, "_state.json");
+    const agents = join(dest, "AGENTS.md");
+    runSetup(sharedBase(dest, "codex"));
+    rmSync(statePath);
+    runSetup(sharedBase(dest, "codex"));
+    assert.equal(entryOf(statePath, "codex", agents)?.["origin"], "found");
+    writeFileSync(agents, "# Mine\n", "utf8");
+    const doc = runVerb("doctor", sharedBase(dest, "codex"));
+    const check = doc.verify?.checks.find((x) => x.name === "relied-on-content-present");
+    assert.ok(check && !check.pass, "the check fails: " + JSON.stringify(check));
+    assert.ok(check!.detail.includes(agents) && check!.detail.includes("run update to write it"), check!.detail);
+    assert.equal(exitCodeFor(doc), 1);
+    runVerb("update", sharedBase(dest, "codex"));
+    assert.ok(readFileSync(agents, "utf8").includes("Plan before code"), "the update writes the block");
+    const doc2 = runVerb("doctor", sharedBase(dest, "codex"));
+    assert.ok(doc2.verify?.allPass, "doctor passes: " + JSON.stringify(doc2.verify?.checks.filter((x) => !x.pass)));
+    rmSync(dest, { recursive: true, force: true });
+  }
+});
+
+// Codex, then antigravity found, then antigravity updated with the banner.
+function bannerTakeover(): { dest: string; statePath: string; agents: string; codexOnly: string; codexEntry: Record<string, unknown> } {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const agents = join(dest, "AGENTS.md");
+  runSetup(sharedBase(dest, "codex"));
+  const codexOnly = readFileSync(agents, "utf8");
+  const codexEntry = structuredClone(entryOf(statePath, "codex", agents));
+  runSetup(sharedBase(dest, "antigravity", { hook: false }));
+  runSetup(sharedBase(dest, "antigravity", { hook: true }));
+  return { dest, statePath, agents, codexOnly, codexEntry };
+}
+
+test("a banner install after a found install takes over the rules: one copy, the banner lands, both doctors pass", async () => {
+  const { AGENTS_BANNER } = await import("../emit/hooks.ts");
+  const { dest, statePath, agents, codexOnly } = bannerTakeover();
+  const text = readFileSync(agents, "utf8");
+  assert.equal(count(text, AGENTS_BANNER), 1, "the banner once");
+  assert.equal(count(text, "Plan before code"), count(codexOnly, "Plan before code"), "the rules once");
+  const ag = entryOf(statePath, "antigravity", agents);
+  assert.notEqual(ag["origin"], "found", JSON.stringify(ag["origin"]));
+  assert.ok(String(ag.region["recordedText"]).startsWith(AGENTS_BANNER), "antigravity owns banner plus rules");
+  assert.equal(entryOf(statePath, "codex", agents)["origin"], "found");
+  const dc = runVerb("doctor", sharedBase(dest, "codex"));
+  assert.ok(dc.verify?.allPass, "codex doctor: " + JSON.stringify(dc.verify?.checks.filter((x) => !x.pass)));
+  const da = runVerb("doctor", sharedBase(dest, "antigravity"));
+  assert.ok(da.verify?.allPass, "antigravity doctor: " + JSON.stringify(da.verify?.checks.filter((x) => !x.pass)));
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("uninstalling the install that took over hands the contained text back", async () => {
+  const { AGENTS_BANNER } = await import("../emit/hooks.ts");
+  const { dest, statePath, agents, codexOnly, codexEntry } = bannerTakeover();
+  assert.equal(entryOf(statePath, "codex", agents)["origin"], "found", "after the takeover codex relies on the text");
+  const u = runVerb("uninstall", sharedBase(dest, "antigravity"));
+  assert.ok(u.notes.some((n) => n.startsWith(`handed ${agents} to the codex install`)), JSON.stringify(u.notes.filter((n) => /handed/.test(n))));
+  assert.ok(existsSync(agents), "AGENTS.md stays");
+  const text = readFileSync(agents, "utf8");
+  assert.ok(!text.includes(AGENTS_BANNER), "the banner is gone");
+  assert.equal(text, codexOnly, "the rules stay once, as codex wrote them");
+  const c = entryOf(statePath, "codex", agents);
+  assert.equal(c["origin"], "written", "codex owns them again");
+  assert.equal(c.region["separator"], (codexEntry["region"] as Record<string, unknown>)["separator"]);
+  assert.equal(c["created"], codexEntry["created"]);
+  runVerb("uninstall", sharedBase(dest, "codex"));
+  assert.ok(!existsSync(agents), "AGENTS.md is gone");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("a personal install after an enterprise one in the same folder leaves the enterprise rules whole", () => {
+  const ent = (dest: string, harness: string, profile: "personal" | "enterprise") =>
+    sharedBase(dest, harness, { tokenMap: ENTERPRISE_TOKENS, profile });
+  // enterprise first
+  {
+    const dest = destDir();
+    const agents = join(dest, "AGENTS.md");
+    runSetup(ent(dest, "antigravity", "enterprise"));
+    const before = readFileSync(agents, "utf8");
+    const r = runSetup(ent(dest, "codex", "personal"));
+    const e = r.op?.record?.artifacts.find((a) => a.path === agents) as unknown as Record<string, unknown> | undefined;
+    assert.equal(e?.["origin"], "found", JSON.stringify(e));
+    assert.equal(readFileSync(agents, "utf8"), before, "AGENTS.md byte-identical, whether or not codex's gate passes");
+    rmSync(dest, { recursive: true, force: true });
+  }
+  // personal first
+  {
+    const dest = destDir();
+    const statePath = join(dest, "_state.json");
+    const agents = join(dest, "AGENTS.md");
+    runSetup(ent(dest, "codex", "personal"));
+    const personal = readFileSync(agents, "utf8");
+    runSetup(ent(dest, "antigravity", "enterprise"));
+    const text = readFileSync(agents, "utf8");
+    assert.equal(count(text, "Plan before code"), count(personal, "Plan before code"), "one copy of the rules");
+    assert.equal(count(text, "## Enterprise Conduct:"), 1, "the enterprise section once");
+    const ag = entryOf(statePath, "antigravity", agents);
+    assert.notEqual(ag["origin"], "found");
+    assert.ok(String(ag.region["recordedText"]).includes("## Enterprise Conduct:"), "antigravity owns the enterprise block");
+    assert.equal(entryOf(statePath, "codex", agents)["origin"], "found");
+    rmSync(dest, { recursive: true, force: true });
+  }
+});
+
+test("after a takeover, the former owner updating first waits, with one copy", async () => {
+  const { AGENTS_BANNER } = await import("../emit/hooks.ts");
+  const dest = destDir();
+  const agents = join(dest, "AGENTS.md");
+  runSetup(sharedBase(dest, "codex"));
+  runSetup(sharedBase(dest, "antigravity", { hook: true }));
+  const rulesOnce = count(readFileSync(agents, "utf8"), "Plan before code");
+  const changed = { ...TOKENS, USER_FOCUS: "building other things" };
+  const cu = runSetup(sharedBase(dest, "codex", { tokenMap: changed }));
+  const t1 = readFileSync(agents, "utf8");
+  assert.ok(!t1.includes("building other things"), "no insert");
+  assert.equal(count(t1, "Plan before code"), rulesOnce, "one copy of the rules");
+  assert.ok(cu.notes.some((n) => /is on an older version; update that install/.test(n)), JSON.stringify(reliedNotes(cu.notes)));
+  runSetup(sharedBase(dest, "antigravity", { hook: true, tokenMap: changed }));
+  const t2 = readFileSync(agents, "utf8");
+  assert.equal(count(t2, "building other things"), 1, "the new text once");
+  assert.equal(count(t2, "Plan before code"), rulesOnce, "still one copy");
+  assert.equal(count(t2, AGENTS_BANNER), 1, "the banner once");
+  const dc = runVerb("doctor", sharedBase(dest, "codex", { tokenMap: changed }));
+  assert.ok(dc.verify?.allPass, "codex doctor: " + JSON.stringify(dc.verify?.checks.filter((x) => !x.pass)));
+  assert.deepEqual(reliedNotes(dc.notes), [], "no note");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+// --- ownership model Task 5: adopt after a lost state file ---
+
+test("adopt passes from the input to the lifecycle, and uninstall then leaves no empty files", () => {
+  const dest = destDir();
+  // The state (and the uninstall's backups beside it) live outside the root,
+  // so after uninstall the root holds no file at all.
+  const stateDir = mkdtempSync(join(tmpdir(), "cp-state-"));
+  const statePath = join(stateDir, "_state.json");
+  // recall is accepted so the codex config is part of the install (verifyMcp
+  // false: nothing is started).
+  const base = (extra: Record<string, unknown> = {}) =>
+    sharedBase(dest, "codex", { acceptedTools: ["recall"], statePath, ...extra });
+  runSetup(base());
+  assert.ok(existsSync(join(dest, ".codex", "config.toml")), "the config is written");
+  rmSync(statePath); // the state file is lost
+  const r = runSetup(base({ adopt: true }));
+  assert.ok(r.verify?.allPass, "gate passes: " + JSON.stringify(r.verify?.checks.filter((x) => !x.pass)));
+  assert.deepEqual(r.notes.filter((n) => n.startsWith("found:")), [], "no found note");
+  const rec = readState(statePath).state.installs.find((i) => i.harness === "codex");
+  assert.ok(rec && rec.artifacts.length > 0, "a record");
+  const off = rec!.artifacts.filter((a) => a.origin !== "adopted" || a.created !== true);
+  assert.deepEqual(
+    off.map((a) => ({ path: a.path, origin: a.origin, created: a.created })),
+    [],
+    "every entry adopted and created",
+  );
+  runVerb("uninstall", base());
+  assert.deepEqual(filesUnder(dest), [], "no file stays under the root");
+  rmSync(dest, { recursive: true, force: true });
+  rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("adopt after a lost state, two harnesses sharing AGENTS.md: one banner, both recorded, the file goes", () => {
+  for (const [label, first, second, firstOut] of [
+    ["codex adopts first, antigravity out first", "codex", "antigravity", "antigravity"],
+    ["codex adopts first, codex out first", "codex", "antigravity", "codex"],
+    ["antigravity adopts first", "antigravity", "codex", "antigravity"],
+  ] as const) {
+    const dest = destDir();
+    const stateDir = mkdtempSync(join(tmpdir(), "cp-state-"));
+    const statePath = join(stateDir, "_state.json");
+    const agents = join(dest, "AGENTS.md");
+    const base = (harness: string, extra: Record<string, unknown> = {}) =>
+      sharedBase(dest, harness, { statePath, ...(harness === "antigravity" ? { hook: true } : {}), ...extra });
+    runSetup(base("codex"));
+    runSetup(base("antigravity"));
+    const laid = readFileSync(agents, "utf8");
+    const banner = laid.split("\n")[0]!;
+    assert.ok(banner.startsWith("> "), `${label}: the banner leads the file`);
+    rmSync(statePath); // the state file is lost
+    runSetup(base(first, { adopt: true }));
+    runSetup(base(second, { adopt: true }));
+    const after = readFileSync(agents, "utf8");
+    assert.equal(count(after, banner), 1, `${label}: one banner`);
+    assert.equal(after, laid, `${label}: AGENTS.md as it was`);
+    const installs = readState(statePath).state.installs.map((i) => i.harness).sort();
+    assert.deepEqual(installs, ["antigravity", "codex"], `${label}: both recorded`);
+    assert.equal(entryOf(statePath, "antigravity", agents)?.["origin"], "adopted", `${label}: antigravity owns the banner block`);
+    assert.equal(entryOf(statePath, "codex", agents)?.["origin"], "found", `${label}: codex relies on it`);
+    runVerb("uninstall", base(firstOut));
+    runVerb("uninstall", base(firstOut === "codex" ? "antigravity" : "codex"));
+    assert.ok(!existsSync(agents), `${label}: AGENTS.md is gone: ${existsSync(agents) ? JSON.stringify(readFileSync(agents, "utf8")) : ""}`);
+    rmSync(dest, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});

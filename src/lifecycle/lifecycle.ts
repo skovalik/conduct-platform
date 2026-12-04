@@ -23,6 +23,7 @@ import type {
   ArtifactFormat,
   Artifact,
   InstallRecord,
+  InstallState,
   InstallProfile,
   OwnedElements,
   ElementOutcome,
@@ -33,6 +34,7 @@ import {
   resolvePendingWrites,
   unconfirmedNote,
   keptNote,
+  objectHolds,
   type LifecycleTestHooks,
 } from "./pending.ts";
 import {
@@ -99,6 +101,12 @@ export interface Payload {
   // their own copy of conduct's text: the entry owns nothing, its conflict
   // clears, and no later update inserts there. Acts only on an unconfirmed entry.
   keep?: string[];
+  // After a lost or deleted install state: content found in place that equals
+  // conduct's current payload exactly is recorded as conduct's (origin
+  // "adopted"), so uninstall removes it. Never a partial or different value,
+  // never an edited seed, and never content another install at this root owns
+  // (it stays found). Default false: found content stays the user's.
+  adopt?: boolean;
   // Internal: set only by the orchestrator, never by a caller's input. The
   // paths whose pending write the orchestrator resolved as unconfirmed in this
   // run (it resolves before the lifecycle does, so the lifecycle's own resolve
@@ -213,6 +221,34 @@ export function ownsContent(a: Artifact): boolean {
   return (a.region.keyPaths ?? []).length > 0 || (a.region.elements ?? []).some(ownsElement);
 }
 
+// Every other install at this root whose entry at `path` owns content, in
+// state order.
+export function ownersAt(
+  state: InstallState,
+  root: string,
+  harness: string,
+  path: string,
+): Array<{ harness: string; artifact: Artifact }> {
+  const out: Array<{ harness: string; artifact: Artifact }> = [];
+  for (const i of state.installs) {
+    if (i.root !== root || i.harness === harness) continue;
+    const a = i.artifacts.find((x) => x.path === path);
+    if (a && ownsContent(a)) out.push({ harness: i.harness, artifact: a });
+  }
+  return out;
+}
+
+// Another install at this root whose entry at `path` owns content (the first
+// in state order), or undefined.
+export function ownerAt(
+  state: InstallState,
+  root: string,
+  harness: string,
+  path: string,
+): { harness: string; artifact: Artifact } | undefined {
+  return ownersAt(state, root, harness, path)[0];
+}
+
 // Every parent of a dotted path, outermost first ("a.b.c": "a", "a.b").
 function parentsOf(path: string): string[] {
   const parts = path.split(".");
@@ -234,6 +270,29 @@ function withoutElementPaths(json: Json, elementPaths: string[]): Json {
   const out = structuredClone(json) as Json;
   for (const e of elementPaths) deletePath(out, e.split("."));
   return out;
+}
+
+// adopt's note per adopted artifact; `what` is "block" or "N key(s)".
+function adoptedNote(path: string, what: string): string {
+  return `adopted ${path}: conduct now owns its ${what}, and uninstall removes it`;
+}
+
+// Does the first occurrence of `block` (the one uninstall removes) stand on
+// lines of its own: it starts at the file start or right after a line break,
+// and ends at the file end or right before one? A block that runs into the
+// user's text on the same line is never adopted: uninstall would cut it out of
+// the user's line.
+function onOwnLines(text: string, block: string): boolean {
+  return onOwnLinesAt(text, text.indexOf(block), block.length);
+}
+
+// The same for the occurrence of `len` characters at `at` (none when at < 0).
+function onOwnLinesAt(text: string, at: number, len: number): boolean {
+  if (at < 0) return false;
+  const end = at + len;
+  const startOk = at === 0 || text[at - 1] === "\n";
+  const endOk = end === text.length || text.startsWith("\n", end) || text.startsWith("\r\n", end);
+  return startOk && endOk;
 }
 
 // A release or a drop that took no rule off disk gets no note.
@@ -335,6 +394,8 @@ export function install(
   // Markdown files that already held conduct's block (found): one note for
   // all of them after the loop, not one per file.
   const foundFiles: string[] = [];
+  // The same, where another install owns that text: one note per owner.
+  const ownedFound = new Map<string, string[]>();
   // Markdown files where an update added conduct's current block beside the
   // user's copy of an earlier one: one note for all of them, as above.
   const copyFiles: string[] = [];
@@ -364,6 +425,9 @@ export function install(
     // The entry's origin: conduct's write, unless a config entry owns nothing
     // and relies on found keys.
     let origin: Artifact["origin"] = "written";
+    // adopt: what this run adopted in the artifact, for its note ("block" or
+    // "N key(s)"); undefined when it adopted nothing.
+    let adoptedWhat: string | undefined;
 
     if (pa.format === "markdown") {
       const priorArt = prior?.artifacts.find((x) => x.path === pa.path);
@@ -374,6 +438,19 @@ export function install(
         if (!existedBefore) {
           r = upsertMarkdownRegion("", "", pa.markdownRegion ?? "");
           createdNow = true;
+        } else if (
+          !priorArt &&
+          payload.adopt &&
+          existing.trimEnd() === (pa.markdownRegion ?? "").trimEnd() &&
+          ownersAt(state, payload.root, payload.harness, pa.path).length === 0
+        ) {
+          // adopt: an unedited seed (the whole file is conduct's seed) that no
+          // other install's record owns is conduct's again. It is recorded
+          // with no separator, so uninstall uses the join and deletes the file.
+          r = { merged: existing, status: "unchanged" };
+          createdNow = true;
+          origin = "adopted";
+          adoptedWhat = "block";
         } else if (!priorArt) {
           // The user's own file, or another harness's seed: never appended to
           // or owned, so no uninstall of this harness can empty it.
@@ -445,6 +522,253 @@ export function install(
       }
       if (!r) r = upsertMarkdownRegion(existing, priorRegionText(prior, pa.path), pa.markdownRegion ?? "");
       const block = (pa.markdownRegion ?? "").trimEnd();
+      // One owner per region: another install at this root owns text here.
+      // The rules, in order: (a) its text equals or contains this block: this
+      // install relies on it (found) and writes nothing; (c) this block
+      // contains its text, which is in the file: this install replaces that
+      // text with its block in place and owns it, and the other install now
+      // relies on it; (b) this install was found on text the owner still
+      // holds, and ships a different block: the owner is behind, so this
+      // install waits (found) and inserts nothing. Otherwise the two installs
+      // ship different blocks, and this one goes on as a fresh install would.
+      // A seed never meets these rules (the memory index stays the first
+      // install's).
+      const priorText = priorRegionText(prior, pa.path);
+      const owners =
+        !pa.seed && block !== "" && r.status !== "conflict" ? ownersAt(state, payload.root, payload.harness, pa.path) : [];
+      if (owners.length > 0) {
+        const textOf = (o: { artifact: Artifact }): string => o.artifact.region.recordedText ?? "";
+        // This install's own earlier block comes out first, so neither rule
+        // leaves it behind as a stale copy. Judged by position: the first copy
+        // of its text that does not lie inside an owner's text in the file. A
+        // copy only inside an owner's text (two installs that claimed one
+        // region before the one-owner rules) is the owner's, and stays.
+        let base = existing;
+        if (priorText !== "") {
+          const spans = owners
+            .map((o) => [existing.indexOf(textOf(o)), textOf(o).length] as const)
+            .filter(([at]) => at >= 0);
+          const inside = (at: number): boolean =>
+            spans.some(([start, len]) => at >= start && at + priorText.length <= start + len);
+          let at = existing.indexOf(priorText);
+          while (at >= 0 && inside(at)) at = existing.indexOf(priorText, at + 1);
+          if (at >= 0) {
+            const rm = removeMarkdownRegion(existing, priorText, priorArt?.region.separator, at);
+            if (rm.status === "removed") base = rm.merged;
+          }
+        }
+        // Rule (a). When this install owns its own block here, it relies on an
+        // owner (and takes its own block out) only while the owner's text is
+        // in the file: relying on text the user deleted would leave conduct's
+        // rules owned by no one, or take out the only copy. A found or fresh
+        // install relies on the owner's recorded text even when the user
+        // deleted it (I4): doctor then reports the missing content.
+        const holder = owners.find(
+          (o) => textOf(o).includes(block) && (priorText === "" || existing.includes(textOf(o))),
+        );
+        const inner = holder
+          ? undefined
+          : owners.find((o) => textOf(o) !== block && block.includes(textOf(o)) && base.includes(textOf(o)));
+        const priorFound = priorText === "" && priorArt && isFound(priorArt) ? priorArt.region.foundText ?? "" : "";
+        const behind =
+          holder || inner || priorFound === ""
+            ? undefined
+            : owners.find((o) => textOf(o).includes(priorFound) && !block.includes(textOf(o)));
+        const relyOn = holder ?? behind;
+        if (relyOn) {
+          const entry: Artifact = {
+            path: pa.path,
+            format: "markdown",
+            sha256: hashCanonical(base),
+            region: {
+              format: "markdown",
+              recordedText: "",
+              foundText: block,
+              ...(behind ? { waitingOn: hashCanonical(textOf(behind)) } : {}),
+              hash: hashCanonical(pa.markdownRegion ?? ""),
+            },
+            writtenAndVerified: true,
+            created: false,
+            origin: "found",
+          };
+          if (holder && base.includes(block)) {
+            ownedFound.set(holder.harness, [...(ownedFound.get(holder.harness) ?? []), pa.path]);
+          }
+          if (behind) {
+            notes.push(
+              `${pa.path}: the ${behind.harness} install owns conduct's text here and is on an older version; update that install`,
+            );
+          }
+          // A file this install created stays conduct's to delete: when its own
+          // block came out, the owner whose text stays takes `created`, so the
+          // last install out still removes the file.
+          const passCreated =
+            base !== existing && priorArt?.created === true && relyOn.artifact.created !== true
+              ? [{ harness: relyOn.harness, artifact: { ...relyOn.artifact, created: true } }]
+              : [];
+          if (base === existing) {
+            upsertArtifact(rec, entry);
+            upsertInstall(state, rec);
+            writeState(state, statePath);
+          } else {
+            const out = base;
+            ledgeredWrite(
+              state,
+              rec,
+              statePath,
+              {
+                path: pa.path,
+                kind: "write",
+                preSha: sha256(existing),
+                postSha: sha256(out),
+                artifact: entry,
+                ...(passCreated.length > 0 ? { others: passCreated } : {}),
+              },
+              () => writeAtomic(pa.path, out),
+              hooks,
+            );
+          }
+          continue;
+        }
+        if (inner) {
+          const t = textOf(inner);
+          const at = base.indexOf(t);
+          // The file may already hold this install's whole block around the
+          // owner's text (after a lost state, the other install adopted the
+          // inner text first). Replacing the inner text would write the block
+          // twice, so nothing is written. Under adopt, an occurrence on lines
+          // of its own is taken over in place: its start was not this
+          // install's insert, so it records no separator (uninstall uses the
+          // join), and it is created when the file holds nothing but the
+          // block. Otherwise the occurrence is found content: without adopt it
+          // stays the user's (unless this install already owned its block
+          // here), and under adopt a block that shares a line with the user's
+          // text is never taken. A found entry owns nothing, and the other
+          // install keeps owning its text.
+          const blockAt = at >= 0 ? base.lastIndexOf(block, at) : -1;
+          const inPlace = blockAt >= 0 && at + t.length <= blockAt + block.length;
+          const takeInPlace = payload.adopt === true ? onOwnLinesAt(base, blockAt, block.length) : priorText !== "";
+          if (inPlace && !takeInPlace) {
+            const out = base;
+            const found: Artifact = {
+              path: pa.path,
+              format: "markdown",
+              sha256: hashCanonical(out),
+              region: { format: "markdown", recordedText: "", foundText: block, hash: hashCanonical(pa.markdownRegion ?? "") },
+              writtenAndVerified: true,
+              created: false,
+              origin: "found",
+            };
+            foundFiles.push(pa.path);
+            if (out === existing) {
+              upsertArtifact(rec, found);
+              upsertInstall(state, rec);
+              writeState(state, statePath);
+            } else {
+              // This install's own old block came out above.
+              ledgeredWrite(
+                state,
+                rec,
+                statePath,
+                { path: pa.path, kind: "write", preSha: sha256(existing), postSha: sha256(out), artifact: found },
+                () => writeAtomic(pa.path, out),
+                hooks,
+              );
+            }
+            continue;
+          }
+          const out = inPlace ? base : base.slice(0, at) + block + base.slice(at + t.length);
+          const was = inner.artifact;
+          const adoptedHere = inPlace && payload.adopt === true;
+          const created = adoptedHere ? out.trimEnd() === block : was.created;
+          const entry: Artifact = {
+            path: pa.path,
+            format: "markdown",
+            sha256: hashCanonical(out),
+            region: {
+              format: "markdown",
+              recordedText: block,
+              ...(!inPlace && was.region.separator !== undefined ? { separator: was.region.separator } : {}),
+              hash: hashCanonical(pa.markdownRegion ?? ""),
+            },
+            writtenAndVerified: true,
+            ...(created !== undefined ? { created } : {}),
+            origin: adoptedHere ? "adopted" : "written",
+          };
+          const former: Artifact = {
+            ...was,
+            region: { format: "markdown", recordedText: "", foundText: t, hash: was.region.hash },
+            created: false,
+            origin: "found",
+          };
+          delete former.standingConflict;
+          notes.push(
+            inPlace
+              ? `${pa.path}: took over conduct's text from the ${inner.harness} install; that install now relies on it`
+              : `${pa.path}: took over conduct's text from the ${inner.harness} install to add this install's part; that install now relies on it`,
+          );
+          if (adoptedHere) notes.push(adoptedNote(pa.path, "block"));
+          if (out === existing) {
+            // In place, nothing to write: both entries change in one state write.
+            upsertArtifact(rec, entry);
+            const formerInst = findInstall(state, payload.root, inner.harness);
+            if (formerInst) upsertArtifact(formerInst, former);
+            upsertInstall(state, rec);
+            writeState(state, statePath);
+            continue;
+          }
+          ledgeredWrite(
+            state,
+            rec,
+            statePath,
+            {
+              path: pa.path,
+              kind: "write",
+              preSha: sha256(existing),
+              postSha: sha256(out),
+              artifact: entry,
+              others: [{ harness: inner.harness, artifact: former }],
+            },
+            () => {
+              writeAtomic(pa.path, out);
+              const verify = readFileOr(pa.path, "");
+              return { sha256: hashCanonical(verify), writtenAndVerified: hashCanonical(verify) === hashCanonical(out) };
+            },
+            hooks,
+          );
+          continue;
+        }
+      }
+      if (
+        payload.adopt &&
+        !pa.seed &&
+        existedBefore &&
+        block !== "" &&
+        r.status === "unchanged" &&
+        priorRegionText(prior, pa.path) === "" &&
+        onOwnLines(existing, block)
+      ) {
+        // adopt: the block found in place, on lines of its own, is conduct's
+        // again (no other install owns text here that holds it: rule (a)
+        // above took that case). A block that shares a line with the user's
+        // text stays found (onOwnLines). It is
+        // recorded with no separator, so uninstall uses the join for such
+        // records. A file that holds nothing but the block is created, so
+        // uninstall deletes it instead of leaving it empty. Nothing is written.
+        upsertArtifact(rec, {
+          path: pa.path,
+          format: "markdown",
+          sha256: hashCanonical(existing),
+          region: { format: "markdown", recordedText: block, hash: hashCanonical(pa.markdownRegion ?? "") },
+          writtenAndVerified: true,
+          created: existing.trimEnd() === block,
+          origin: "adopted",
+        });
+        notes.push(adoptedNote(pa.path, "block"));
+        upsertInstall(state, rec);
+        writeState(state, statePath);
+        continue;
+      }
       if (!pa.seed && existedBefore && block !== "" && r.status === "unchanged" && priorRegionText(prior, pa.path) === "") {
         // Found: the file already holds conduct's block and this install owns
         // no text in it. The block stays the user's: nothing is written, the
@@ -507,7 +831,13 @@ export function install(
         ...(separator !== undefined ? { separator } : {}),
         hash: hashCanonical(pa.markdownRegion ?? ""),
       };
-      notes.push(createdNow ? `seeded ${pa.path}` : `${cs}: ${r.status} markdown region in ${pa.path}`);
+      notes.push(
+        adoptedWhat
+          ? adoptedNote(pa.path, adoptedWhat)
+          : createdNow
+            ? `seeded ${pa.path}`
+            : `${cs}: ${r.status} markdown region in ${pa.path}`,
+      );
     } else if (pa.format === "json" || pa.format === "toml") {
       // The recorded prior object is what lets update REPAIR an owned value we
       // shipped wrong: on-disk == recorded means ours-untouched (replace);
@@ -521,7 +851,35 @@ export function install(
       const elementPaths = [...new Set(pa.jsonElementPaths ?? [])];
       const atOrUnderElement = (k: string): boolean => elementPaths.some((e) => k === e || k.startsWith(e + "."));
       const wholeJson = withoutElementPaths(pa.json ?? {}, elementPaths);
-      const r = merge(existing, wholeJson, priorArt?.region.recordedJson);
+      // The one-owner rule (a) for keys: a desired key this install does not
+      // own, absent from the file, that another install at this root owns with
+      // an equal recorded value, is found: it leaves the merge, so nothing is
+      // written for it, and the record lists it in foundKeyPaths.
+      const onDiskBefore = parseConfig(pa.format, existing) ?? {};
+      const otherEntries = state.installs
+        .filter((i) => i.root === payload.root && i.harness !== payload.harness)
+        .map((i) => i.artifacts.find((a) => a.path === pa.path))
+        .filter((a): a is Artifact => a !== undefined);
+      const ownedElsewhere = (pa.jsonKeyPaths ?? []).filter(
+        (k) =>
+          !atOrUnderElement(k) &&
+          !(priorArt?.region.keyPaths ?? []).includes(k) &&
+          valueAtPath(wholeJson, k) !== undefined &&
+          valueAtPath(onDiskBefore, k) === undefined &&
+          otherEntries.some(
+            (a) =>
+              (a.region.keyPaths ?? []).includes(k) &&
+              !!a.region.recordedJson &&
+              objectHolds(a.region.recordedJson, wholeJson, [k]) &&
+              objectHolds(wholeJson, a.region.recordedJson, [k]),
+          ),
+      );
+      let mergeJson = wholeJson;
+      if (ownedElsewhere.length > 0) {
+        mergeJson = structuredClone(wholeJson) as Json;
+        for (const k of ownedElsewhere) deletePath(mergeJson, k.split("."));
+      }
+      const r = merge(existing, mergeJson, priorArt?.region.recordedJson);
       if (r.status === "parse-conflict") {
         // The user's file is non-empty and unparseable (a trailing comma is
         // enough). Old behavior treated it as an empty base and WIPED it; now
@@ -589,7 +947,12 @@ export function install(
       // found. Collisions still disown.
       const priorOwned = new Set(priorArt?.region.keyPaths ?? []);
       const owned = ownedAfterCollisions(
-        [...newPaths.filter((k) => valueAtPath(before, k) === undefined || priorOwned.has(k)), ...carried],
+        [
+          ...newPaths.filter(
+            (k) => (valueAtPath(before, k) === undefined && !ownedElsewhere.includes(k)) || priorOwned.has(k),
+          ),
+          ...carried,
+        ],
         r.collisions,
       );
       // Every other desired path that was on disk before the merge is the
@@ -603,7 +966,18 @@ export function install(
       const userPaths = newPaths.filter((k) => !owned.includes(k) && valueAtPath(before, k) !== undefined);
       const touched = (k: string): boolean =>
         [...r.addedKeys, ...r.replacedKeys, ...r.collisions].some(atOrUnder(k));
-      const foundPaths = userPaths.filter((k) => !touched(k));
+      // adopt: an equal path (one the merge left untouched, whose value on
+      // disk equals conduct's both ways, so a superset such as the user's own
+      // extra env stays theirs) that no other install at this root owns is
+      // conduct's again; one another install owns stays found (rule (a)). A
+      // put-back path, partial or different, is never adopted.
+      const otherOwnsKey = (k: string): boolean =>
+        otherEntries.some((a) => (a.region.keyPaths ?? []).some((o) => atOrUnder(o)(k) || atOrUnder(k)(o)));
+      const equalOnDisk = (k: string): boolean => objectHolds(before, wholeJson, [k]) && objectHolds(wholeJson, before, [k]);
+      const untouched = userPaths.filter((k) => !touched(k));
+      const adoptedKeys = payload.adopt ? untouched.filter((k) => equalOnDisk(k) && !otherOwnsKey(k)) : [];
+      owned.push(...adoptedKeys);
+      const foundPaths = untouched.filter((k) => !adoptedKeys.includes(k));
       const putBack = userPaths.filter((k) => touched(k));
       const underUser = (key: string): boolean => userPaths.some((k) => atOrUnder(k)(key));
       const addedKeys = r.addedKeys.filter((k) => !underUser(k));
@@ -626,6 +1000,7 @@ export function install(
       let elementsAdded = 0;
       let elementsRemoved = 0;
       let elementsChanged = false;
+      const adoptedElements: { path: string; values: unknown[] }[] = [];
       const elNotes: string[] = []; // pushed after the merge note
       if (elementPaths.length > 0 || releasing.length > 0 || createdParents.length > 0) {
         const converted = new Map<string, OwnedElements>();
@@ -640,8 +1015,17 @@ export function install(
         for (const ep of elementPaths) {
           const dv = valueAtPath(pa.json ?? {}, ep);
           const desired = Array.isArray(dv) ? dv : [];
-          const m = mergeElements(obj, ep, desired, priorElements.find((e) => e.path === ep) ?? converted.get(ep));
+          // adopt takes a rule already in the list unless another install at
+          // this root owns it there (rule (a)).
+          const elsewhere = otherEntries.flatMap((a) =>
+            (a.region.elements ?? []).filter((e) => e.path === ep).flatMap((e) => e.values),
+          );
+          const m = mergeElements(obj, ep, desired, priorElements.find((e) => e.path === ep) ?? converted.get(ep), {
+            adopt: payload.adopt === true,
+            ownedElsewhere: elsewhere,
+          });
           if (m.owned) ownedElements.push(m.owned);
+          if (m.adopted.length > 0) adoptedElements.push({ path: ep, values: m.adopted });
           createdParents = unionParents(createdParents, m.createdParents);
           elementsAdded += m.added.length;
           elementsRemoved += m.dropped.length;
@@ -686,7 +1070,14 @@ export function install(
       // existing bytes stay, formatting and TOML comments included. That covers
       // a file where every desired path was found or put back, and an array
       // where every element was found or declined.
-      if (existing.trim() !== "" && addedKeys.length === 0 && replacedKeys.length === 0 && !elementsChanged) {
+      // A file holding nothing yet, whose every key another install owns,
+      // stays as it is too (rule (a) above: nothing is written for them).
+      if (
+        (existing.trim() !== "" || ownedElsewhere.length > 0) &&
+        addedKeys.length === 0 &&
+        replacedKeys.length === 0 &&
+        !elementsChanged
+      ) {
         merged = existing;
       }
       // The pending entry's addedKeys stay key paths; the elements this write
@@ -698,6 +1089,36 @@ export function install(
       const carriedOwned = carried.filter((k) => owned.includes(k));
       // Counted over the new paths only, so the note never prints a negative.
       const disownedCount = newPaths.length - ownedAfterCollisions(newPaths, r.collisions).length;
+      // adopt: a file that holds nothing but this entry's content after the
+      // run (the keys and elements it adopted, and those it added or owned
+      // already) is conduct's to delete once uninstall empties it (created),
+      // as is a file the prior entry already says conduct created. Its owned
+      // arrays and their parents are then conduct's too, so no
+      // {"permissions": {}} husk stays. Any other file adopted into is not
+      // created.
+      const adoptedCount = adoptedKeys.length + adoptedElements.reduce((n, e) => n + e.values.length, 0);
+      if (adoptedCount > 0) {
+        const rest = parseConfig(pa.format, merged) ?? {};
+        for (const k of owned) deletePath(rest, k.split("."));
+        for (const e of ownedElements) {
+          const arr = valueAtPath(rest, e.path);
+          if (!Array.isArray(arr)) continue;
+          const left = arr.filter((x) => !e.values.some((v) => JSON.stringify(v) === JSON.stringify(x)));
+          if (left.length === 0) deletePath(rest, e.path.split("."));
+          else setPath(rest, e.path, left);
+        }
+        const onlyOwn = Object.keys(rest).length === 0;
+        if (onlyOwn) {
+          for (const o of ownedElements) {
+            if (o.values.length === 0) continue;
+            o.createdArray = true;
+            createdParents = unionParents(createdParents, parentsOf(o.path));
+          }
+        }
+        createdNow = priorArt?.created === true || onlyOwn;
+        origin = "adopted";
+        adoptedWhat = `${adoptedCount} key(s)`;
+      }
       // The object the whole-value merge merged in: the element paths are out.
       const recordedJson = structuredClone(wholeJson) as Json;
       for (const k of carriedOwned) setPath(recordedJson, k, structuredClone(valueAtPath(priorRecorded!, k)));
@@ -705,14 +1126,20 @@ export function install(
         format: pa.format,
         keyPaths: owned,
         recordedJson,
-        ...(foundPaths.length > 0 ? { foundKeyPaths: foundPaths } : {}),
+        ...(foundPaths.length + ownedElsewhere.length > 0 ? { foundKeyPaths: [...foundPaths, ...ownedElsewhere] } : {}),
         ...(ownedElements.length > 0 ? { elements: ownedElements } : {}),
         ...(createdParents.length > 0 ? { createdParents } : {}),
         hash: hashCanonical(JSON.stringify(pa.json ?? {})),
       };
       // An entry that owns nothing and relies on found keys is found; one that
       // owns some keys or elements is conduct's write, with its found keys listed.
-      origin = owned.length === 0 && !ownedElements.some(ownsElement) && foundPaths.length > 0 ? "found" : "written";
+      // An entry this run adopted into is "adopted" (set above).
+      if (origin !== "adopted") {
+        origin =
+          owned.length === 0 && !ownedElements.some(ownsElement) && foundPaths.length + ownedElsewhere.length > 0
+            ? "found"
+            : "written";
+      }
       // Found paths, and put-back paths with no collision, count as already in
       // place; a put-back path with a collision counts as collided.
       const inPlace = foundPaths.length + putBack.filter((k) => ownedAfterCollisions([k], r.collisions).length === 1).length;
@@ -725,6 +1152,7 @@ export function install(
         `${cs}: merged ${addedKeys.length + elementsAdded} ${pa.format} key(s)${repaired}${disowned}${already} into ${pa.path}`,
       );
       notes.push(...elNotes);
+      if (adoptedWhat) notes.push(adoptedNote(pa.path, adoptedWhat));
       if (carriedOwned.length > 0) {
         notes.push(
           `carried ${carriedOwned.length} owned key(s) no longer shipped in ${pa.path}; uninstall still removes them: ${carriedOwned.slice(0, 3).join(", ")}`,
@@ -748,15 +1176,23 @@ export function install(
       writtenAndVerified: true,
       // created carries forward across updates: what matters is whether the FIRST
       // install found a file here, not whether this re-install did. A seed laid
-      // over an absent file is conduct's, whatever a prior entry said.
+      // over an absent file is conduct's, whatever a prior entry said. An
+      // adopted file is created when it held nothing but the adopted content.
       created: createdNow ?? prior?.artifacts.find((x) => x.path === pa.path)?.created ?? !existedBefore,
       ...(pa.seed && pa.format === "markdown" ? { seed: true } : {}),
-      origin,
+      // An adopted entry stays "adopted" on every later update that still owns
+      // its content (this run's own write keeps the origin it came with).
+      origin:
+        origin === "written" && prior?.artifacts.find((x) => x.path === pa.path)?.origin === "adopted"
+          ? "adopted"
+          : origin,
     };
     // An update with nothing new leaves the file alone: no rewrite, so its
     // modified time stays and a symlink at the path is not replaced. Such a
     // write takes no pending entry.
-    if (existedBefore && merged === existing) {
+    // (A file that is absent and stays empty, every key of it found, is not
+    // created.)
+    if (merged === existing && (existedBefore || merged === "")) {
       upsertArtifact(rec, entry);
       upsertInstall(state, rec);
       writeState(state, statePath); // ledger after each artifact (crash-safe)
@@ -785,6 +1221,12 @@ export function install(
         };
       },
       hooks,
+    );
+  }
+  for (const [owner, files] of ownedFound) {
+    notes.push(
+      `found: ${files.length} file(s) already hold conduct's text, owned by the ${owner} install (${files.slice(0, 3).join(", ")}); ` +
+        `this install relies on it, and its uninstall leaves it`,
     );
   }
   if (foundFiles.length > 0) {
@@ -1018,6 +1460,183 @@ function pruneEmptyDirs(start: string, stopRoot: string): void {
   }
 }
 
+// ---------- Shared files: the hand-over at uninstall ----------
+//
+// Two installs in one folder share AGENTS.md and the memory files: one owns
+// each region, and the others rely on it (found). When the owner uninstalls,
+// an install that relies on its content takes it over in place, with the
+// owner's separator and created, so the last install that uses shared content
+// is the one whose uninstall removes it.
+
+type HandOver = { harness: string; artifact: Artifact };
+
+function handedNote(path: string, harness: string): string {
+  return `handed ${path} to the ${harness} install, which uses the same content; its uninstall removes it`;
+}
+
+// This entry leaves the record and each receiver's converted entry replaces
+// its own, in memory; the caller writes the state once for all of it.
+function handOver(state: InstallState, root: string, rec: InstallRecord, a: Artifact, others: HandOver[]): void {
+  rec.artifacts = rec.artifacts.filter((x) => x.path !== a.path);
+  for (const o of others) {
+    const inst = findInstall(state, root, o.harness);
+    if (inst) upsertArtifact(inst, o.artifact);
+  }
+  upsertInstall(state, rec);
+}
+
+// The receiver's entry once it owns `text`: written, with the giver's
+// separator and created (absent when the giver's record predates them).
+function asOwner(entry: Artifact, giver: Artifact, region: Artifact["region"], fileText: string): Artifact {
+  const out: Artifact = { ...entry, sha256: hashCanonical(fileText), region, origin: "written" };
+  if (giver.created === undefined) delete out.created;
+  else out.created = giver.created;
+  return out;
+}
+
+// The install that relies on this markdown entry's text: first one whose
+// found text equals it, else first one whose found text it contains (rule
+// (c)'s inverse), each in state order. Only while the text is in the file.
+function markdownReceiver(
+  state: InstallState,
+  root: string,
+  harness: string,
+  a: Artifact,
+  existing: string,
+): { harness: string; text: string; converted: (fileText: string) => Artifact } | undefined {
+  const own = a.region.recordedText ?? "";
+  if (own === "" || !existing.includes(own)) return undefined;
+  const relying: Array<{ harness: string; entry: Artifact; text: string }> = [];
+  for (const i of state.installs) {
+    if (i.root !== root || i.harness === harness) continue;
+    const e = i.artifacts.find((x) => x.path === a.path);
+    const t = e && isFound(e) ? e.region.foundText ?? "" : "";
+    if (e && t !== "" && own.includes(t)) relying.push({ harness: i.harness, entry: e, text: t });
+  }
+  const pick = relying.find((x) => x.text === own) ?? relying[0];
+  if (!pick) return undefined;
+  return {
+    harness: pick.harness,
+    text: pick.text,
+    converted: (fileText) =>
+      asOwner(
+        pick.entry,
+        a,
+        {
+          format: "markdown",
+          recordedText: pick.text,
+          ...(a.region.separator !== undefined ? { separator: a.region.separator } : {}),
+          hash: pick.text === own ? a.region.hash : pick.entry.region.hash,
+        },
+        fileText,
+      ),
+  };
+}
+
+// Per owned key, the first install in state order that relies on it (found,
+// with an equal value in both records' recordedJson). One converted entry per
+// receiving install, owning the keys it takes.
+function configReceivers(
+  state: InstallState,
+  root: string,
+  harness: string,
+  a: Artifact,
+  owned: string[],
+): Array<{ harness: string; keys: string[]; converted: Artifact }> {
+  const ours = a.region.recordedJson;
+  if (!ours) return [];
+  const byHarness = new Map<string, { entry: Artifact; keys: string[] }>();
+  for (const k of owned) {
+    for (const i of state.installs) {
+      if (i.root !== root || i.harness === harness) continue;
+      const e = i.artifacts.find((x) => x.path === a.path);
+      const theirs = e?.region.recordedJson;
+      if (!e || !theirs || !(e.region.foundKeyPaths ?? []).includes(k)) continue;
+      if (!objectHolds(theirs, ours, [k]) || !objectHolds(ours, theirs, [k])) continue;
+      const got = byHarness.get(i.harness) ?? { entry: e, keys: [] };
+      got.keys.push(k);
+      byHarness.set(i.harness, got);
+      break;
+    }
+  }
+  return [...byHarness].map(([h, { entry, keys }]) => {
+    const found = (entry.region.foundKeyPaths ?? []).filter((k) => !keys.includes(k));
+    const region: Artifact["region"] = { ...entry.region, keyPaths: [...(entry.region.keyPaths ?? []), ...keys] };
+    if (found.length > 0) region.foundKeyPaths = found;
+    else delete region.foundKeyPaths;
+    const converted = asOwner(entry, a, region, "");
+    converted.sha256 = entry.sha256;
+    return { harness: h, keys, converted };
+  });
+}
+
+// ---------- Doctor: the content an install relies on ----------
+
+export interface ReliedOnCheck {
+  applies: boolean; // the record holds found content (markdown text or config keys)
+  pass: boolean;
+  detail: string;
+  notes: string[];
+}
+
+// Doctor's relied-on-content-present check (doctor only, never the install
+// gate). Each found entry whose file no longer holds its found text, or whose
+// found keys no longer hold their recorded values, is judged:
+//   - another install owns content there: it passes, with a note. "Waiting"
+//     when this install waited for that owner (rule (b)) and the owner still
+//     holds the text it waited on; otherwise the note covers both a version
+//     difference and an edit.
+//   - no install owns it: it fails, and an update writes it (fresh insert).
+export function reliedOnCheck(state: InstallState, rec: InstallRecord): ReliedOnCheck {
+  const notes: string[] = [];
+  const missing: string[] = [];
+  let applies = false;
+  const ownerNote = (path: string, harness: string): string =>
+    `${path}: the ${harness} install owns conduct's text here, and it is not the text this install expects: ` +
+    `one of the two installs is on another version, or the text was edited. Run update for both installs; ` +
+    `an edit then shows up as a conflict in that install's update.`;
+  for (const a of rec.artifacts) {
+    if (a.format === "markdown") {
+      const text = isFound(a) ? a.region.foundText ?? "" : "";
+      if (text === "") continue;
+      applies = true;
+      if (readFileOr(a.path, "").includes(text)) continue;
+      const owners = ownersAt(state, rec.root, rec.harness, a.path);
+      if (owners.length === 0) {
+        missing.push(a.path);
+        continue;
+      }
+      const waitedOn = a.region.waitingOn
+        ? owners.find((o) => hashCanonical(o.artifact.region.recordedText ?? "") === a.region.waitingOn)
+        : undefined;
+      notes.push(
+        waitedOn ? `${a.path}: waiting for the ${waitedOn.harness} install to update` : ownerNote(a.path, owners[0]!.harness),
+      );
+    } else if (a.format === "json" || a.format === "toml") {
+      const keys = a.region.foundKeyPaths ?? [];
+      if (keys.length === 0) continue;
+      applies = true;
+      const obj = parseConfig(a.format, readFileOr(a.path, "")) ?? {};
+      const recorded = a.region.recordedJson;
+      const gone = keys.filter((k) => !recorded || !objectHolds(obj, recorded, [k]));
+      if (gone.length === 0) continue;
+      const owners = ownersAt(state, rec.root, rec.harness, a.path);
+      const ownerOf = (k: string) => owners.find((o) => (o.artifact.region.keyPaths ?? []).includes(k));
+      if (gone.every((k) => ownerOf(k))) notes.push(ownerNote(a.path, ownerOf(gone[0]!)!.harness));
+      else missing.push(a.path);
+    }
+  }
+  return {
+    applies,
+    pass: missing.length === 0,
+    detail:
+      missing.length === 0
+        ? "every file holds the content this install relies on, or another install owns it"
+        : `relied-on content missing: ${missing.join(", ")}; run update to write it`,
+    notes,
+  };
+}
+
 export function uninstall(
   root: string,
   harness: string,
@@ -1067,12 +1686,41 @@ export function uninstall(
     }
     const existing = readFileOr(a.path, "");
     if (existing === "") {
-      notes.push(`missing, skipping: ${a.path}`);
+      // An empty file conduct created is deleted, as the husk a removal leaves
+      // is. Any other empty file, or a missing one, holds nothing of ours:
+      // removing a region from it would only read as a conflict.
+      if (a.created && existsSync(a.path)) {
+        ledgeredWrite(
+          state,
+          rec,
+          statePath,
+          { path: a.path, kind: "remove", preSha: sha256(existing), postSha: null },
+          () => {
+            rmSync(a.path);
+            pruneEmptyDirs(dirname(a.path), root);
+          },
+          hooks,
+        );
+        notes.push(`removed ${a.path} (created by the install, empty after removing our ${a.format === "markdown" ? "region" : "keys"})`);
+      } else {
+        notes.push(`missing, skipping: ${a.path}`);
+      }
       continue;
     }
     if (isFound(a) && !ownsContent(a)) {
       // The file held this content before the install: no write, no backup.
       notes.push(`kept ${a.path}: its content was there before the install`);
+      continue;
+    }
+    // The hand-over (shared files): before this install removes text it owns,
+    // another install at this root that relies on it (found) takes it over,
+    // so the last install that uses shared content is the one that removes it.
+    // Equal text stays in place and writes nothing, so it needs no backup.
+    const md = a.format === "markdown" && !a.seed && !a.kept ? markdownReceiver(state, root, harness, a, existing) : undefined;
+    if (md && md.text === (a.region.recordedText ?? "")) {
+      handOver(state, root, rec, a, [{ harness: md.harness, artifact: md.converted(existing) }]);
+      writeState(state, statePath);
+      notes.push(handedNote(a.path, md.harness));
       continue;
     }
     if (opts.backupDir) {
@@ -1098,13 +1746,14 @@ export function uninstall(
     // the directories they emptied are folded up to the root.
     // Each write or delete is ledgered (kind "remove": the entry leaves the
     // record with it); a removal whose bytes equal the file's writes nothing.
-    const finish = (merged: string, what: string): void => {
+    const finish = (merged: string, what: string, others: HandOver[] = []): void => {
+      const carry = others.length > 0 ? { others } : {};
       if (a.created && contentEmpty(a.format, merged)) {
         ledgeredWrite(
           state,
           rec,
           statePath,
-          { path: a.path, kind: "remove", preSha: sha256(existing), postSha: null },
+          { path: a.path, kind: "remove", preSha: sha256(existing), postSha: null, ...carry },
           () => {
             rmSync(a.path);
             pruneEmptyDirs(dirname(a.path), root);
@@ -1118,10 +1767,16 @@ export function uninstall(
             state,
             rec,
             statePath,
-            { path: a.path, kind: "remove", preSha: sha256(existing), postSha: sha256(merged) },
+            { path: a.path, kind: "remove", preSha: sha256(existing), postSha: sha256(merged), ...carry },
             () => writeAtomic(a.path, merged),
             hooks,
           );
+        } else if (others.length > 0) {
+          // Nothing came out of the file: the hand-over note (the caller's)
+          // is the only note.
+          handOver(state, root, rec, a, others);
+          writeState(state, statePath);
+          return;
         }
         notes.push(`removed our ${what} from ${a.path}`);
       }
@@ -1143,6 +1798,30 @@ export function uninstall(
       }
       finish(r.merged, "region");
     } else if (a.format === "markdown") {
+      if (md) {
+        // Containment: another install relies on text inside this install's
+        // block. Only this install's part comes out; that text stays in place
+        // and is handed over with this block's separator and created.
+        const own = a.region.recordedText ?? "";
+        const at = existing.indexOf(own);
+        const out = existing.slice(0, at) + md.text + existing.slice(at + own.length);
+        ledgeredWrite(
+          state,
+          rec,
+          statePath,
+          {
+            path: a.path,
+            kind: "remove",
+            preSha: sha256(existing),
+            postSha: sha256(out),
+            others: [{ harness: md.harness, artifact: md.converted(out) }],
+          },
+          () => writeAtomic(a.path, out),
+          hooks,
+        );
+        notes.push(handedNote(a.path, md.harness));
+        continue;
+      }
       const r = removeMarkdownRegion(existing, a.region.recordedText ?? "", a.region.separator);
       if (r.status === "conflict") {
         conflicts.push(a.path);
@@ -1199,19 +1878,37 @@ export function uninstall(
         notes.push(`nothing of ours present in ${a.path}; file untouched`);
         continue;
       }
+      // The hand-over, per key: a key another install relies on (found, with
+      // an equal recorded value) stays in the file and goes to the first such
+      // install in state order; only the rest come out.
+      const receivers = configReceivers(state, root, harness, a, owned);
+      const handedKeys = new Set(receivers.flatMap((x) => x.keys));
+      const others: HandOver[] = receivers.map((x) => ({ harness: x.harness, artifact: x.converted }));
       const snapshot = JSON.stringify(base);
-      for (const k of owned) deletePath(base, k.split("."));
+      for (const k of owned) if (!handedKeys.has(k)) deletePath(base, k.split("."));
       const afterKeys = JSON.stringify(base);
       for (const e of elements) removeElements(base, e);
       pruneCreatedParents(base, a.region.createdParents ?? []);
       const afterAll = JSON.stringify(base);
+      const handed = receivers.map((x) => handedNote(a.path, x.harness));
       if (afterAll === snapshot) {
-        notes.push(`nothing of ours present in ${a.path}; file untouched`);
+        if (others.length > 0) {
+          handOver(state, root, rec, a, others);
+          writeState(state, statePath);
+          notes.push(...handed);
+        } else {
+          notes.push(`nothing of ours present in ${a.path}; file untouched`);
+        }
         continue;
       }
       const keysOut = afterKeys !== snapshot;
       const rulesOut = afterAll !== afterKeys;
-      finish(serializeConfig(a.format, base), keysOut && rulesOut ? "keys and rules" : rulesOut ? "rules" : "keys");
+      finish(
+        serializeConfig(a.format, base),
+        keysOut && rulesOut ? "keys and rules" : rulesOut ? "rules" : "keys",
+        others,
+      );
+      notes.push(...handed);
     }
   }
 

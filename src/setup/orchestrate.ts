@@ -46,6 +46,7 @@ import { provenanceOf } from "../manifest/manifest.ts";
 import {
   install as lifecycleInstall,
   uninstall as lifecycleUninstall,
+  reliedOnCheck,
   type Payload,
   type PayloadArtifact,
   type OpResult,
@@ -87,6 +88,11 @@ export interface SetupInput {
   // (root-relative or absolute) whose edited copy of conduct's text the user
   // keeps as theirs. Conduct then owns none of it and adds nothing there.
   keep?: string[];
+  // After a lost or deleted install state: record content found in place that
+  // equals conduct's current payload exactly as conduct's (origin "adopted"),
+  // so uninstall removes it. Content another install at this root owns stays
+  // found. Default false: found content stays the user's.
+  adopt?: boolean;
   // Test seam (like emitRunner): called around each lifecycle file write or
   // delete; a hook that throws simulates a crash. Never set in real installs.
   lifecycleTestHooks?: LifecycleTestHooks;
@@ -672,6 +678,7 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
       acceptedTools: recordAccepted,
       removeOwned,
       ...(input.keep ? { keep: input.keep } : {}),
+      ...(input.adopt === true ? { adopt: true } : {}),
       ...(unconfirmedNow.length > 0 ? { unconfirmedNow } : {}),
     };
     const op = lifecycleInstall(payload, input.committedAt, input.statePath, input.lifecycleTestHooks);
@@ -856,9 +863,17 @@ export function runDoctor(input: SetupInput): SetupReport {
     probeConfigs: probeConfigPaths(input.root, input.harness),
     handshakeOnly: (rec.acceptedTools ?? []).filter((n) => !(docBlocked ?? []).includes(n)),
   });
+  // The content this install relies on (found), where another install may own
+  // it: doctor only, never the install gate. A failure joins the checks (exit 1).
+  const relied = reliedOnCheck(state, rec);
+  if (relied.applies) {
+    verify.checks.push({ name: "relied-on-content-present", pass: relied.pass, detail: relied.detail });
+    verify.allPass = verify.allPass && relied.pass;
+  }
   notes.push(
     `doctor: ${verify.allPass ? "all checks pass" : "issues found"} across ${files.length} recorded artifact(s); nothing was changed`,
   );
+  notes.push(...relied.notes);
   const conflicts: string[] = [];
   for (const a of rec.artifacts) {
     if (a.standingConflict) {

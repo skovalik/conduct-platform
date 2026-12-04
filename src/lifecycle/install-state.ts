@@ -36,6 +36,10 @@ import type { InstallState, InstallRecord } from "./types.ts";
 // `createdParents` (the parent objects conduct created for those paths), and
 // pending writes gained `addedElements` (the array elements a config write
 // adds, per element path, so a landed write the user then edited is confirmed).
+// So does one owner per shared region: regions gained `waitingOn` (a found
+// install waiting for an older owner to update), and pending writes gained
+// `others` (another install's entry that changes with the write: a takeover's
+// former owner, or a hand-over's receiver at uninstall).
 // All additions optional; older records read
 // fine. writeState stamps the current version on every write, so an upgraded
 // file declares the shape it actually holds.
@@ -69,8 +73,9 @@ export interface ReadResult {
 export function corruptStateMessage(path: string = statePath()): string {
   return (
     `install state at ${path} could not be validated (parse failure or fingerprint mismatch); ` +
-    `refusing to act on it. Inspect the file, or delete it to start fresh ` +
-    `(harnesses it tracked will need reinstalling).`
+    `refusing to act on it. Inspect the file, or delete it to start fresh. ` +
+    `Then reinstall each harness it tracked with "adopt": true, so conduct takes back the content it wrote; ` +
+    `without it, that content stays yours and uninstall leaves it.`
   );
 }
 
