@@ -57,6 +57,26 @@ test("payloadFromEmitted owns server subtrees, leaf-owns the rest, and treats em
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("payloadFromEmitted marks permissions.allow, ask and deny as element paths, not key paths", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cp-emit4-"));
+  const js = join(dir, "settings.json");
+  writeFileSync(
+    js,
+    JSON.stringify({ permissions: { ask: ["WebFetch"], deny: ["Bash(rm:*)"], defaultMode: "plan" }, env: { A: "1" } }),
+    "utf8",
+  );
+  const art = payloadFromEmitted([js])[0]! as unknown as Record<string, unknown>;
+  assert.deepEqual(
+    (installer as unknown as Record<string, unknown>)["ELEMENT_OWNED_PATHS"],
+    ["permissions.allow", "permissions.ask", "permissions.deny"],
+  );
+  assert.deepEqual(art["jsonElementPaths"], ["permissions.ask", "permissions.deny"], "only the paths present");
+  const keys = art["jsonKeyPaths"] as string[];
+  assert.ok(!keys.includes("permissions.ask") && !keys.includes("permissions.deny"), JSON.stringify(keys));
+  assert.ok(keys.includes("permissions.defaultMode") && keys.includes("env.A"), JSON.stringify(keys));
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("every manifest entry has a valid install spec", () => {
   const methods = new Set(["builtin", "mcp", "package", "plugin", "subagent"]);
   for (const e of MANIFEST) {

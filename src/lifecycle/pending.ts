@@ -99,6 +99,29 @@ function configHolds(text: string, format: Artifact["format"], recorded: Json, k
   return true;
 }
 
+// Does the config text hold each added element in the array at its path?
+// Compared by JSON.stringify, as merge/elements.ts compares elements.
+function configHasElements(
+  text: string,
+  format: Artifact["format"],
+  added: NonNullable<PendingWrite["addedElements"]>,
+): boolean {
+  let obj: unknown;
+  try {
+    obj = !text.trim() ? {} : format === "toml" ? parseToml(text) : JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (!isPlainObject(obj)) return false;
+  for (const { path, values } of added) {
+    const arr = valueAtPath(obj, path);
+    if (!Array.isArray(arr)) return false;
+    const onDisk = arr.map((v) => JSON.stringify(v));
+    if (!values.every((v) => onDisk.includes(JSON.stringify(v)))) return false;
+  }
+  return true;
+}
+
 // The record's prior entry for the path still finds its own (non-empty) block
 // in the file, and the new block does not contain that old text, so the old
 // block's presence means the replace did not land. When the new block contains
@@ -141,8 +164,15 @@ export function resolvePendingWrites(state: InstallState, rec: InstallRecord): P
       landed = block !== "" && text.includes(block);
     }
     if (!landed && now !== null && (art.format === "json" || art.format === "toml")) {
+      // Landed when the write added something, every added key holds
+      // conduct's value, AND every added element is in its array: a user
+      // edit elsewhere in the file does not hide a write that landed.
       const keys = pw.addedKeys ?? [];
-      landed = keys.length > 0 && !!art.region.recordedJson && configHolds(text, art.format, art.region.recordedJson, keys);
+      const elements = (pw.addedElements ?? []).filter((e) => e.values.length > 0);
+      landed =
+        (keys.length > 0 || elements.length > 0) &&
+        (keys.length === 0 || (!!art.region.recordedJson && configHolds(text, art.format, art.region.recordedJson, keys))) &&
+        configHasElements(text, art.format, elements);
     }
     if (landed) {
       upsertEntry(rec, art);

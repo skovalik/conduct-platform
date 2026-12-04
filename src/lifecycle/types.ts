@@ -37,7 +37,35 @@ export interface OwnedRegion {
   // json/toml: the desired key paths whose value was already in place (keyPaths
   // never lists them). Absent on records from older installs.
   foundKeyPaths?: string[];
+  // json/toml: the array values conduct owns element by element, one entry per
+  // element path (permissions.allow, ask, deny). Absent on records from older
+  // installs, which owned such a leaf whole (an update converts them).
+  elements?: OwnedElements[];
+  // json/toml, artifact level: the parent objects conduct created for any of
+  // its element paths, outermost first. Each is deleted once it ends empty;
+  // a parent the user had is never listed, so it is never deleted.
+  createdParents?: string[];
   hash: string; // sha256 of the canonical owned content, for divergence detection
+}
+
+// The elements of one array value that conduct owns (see merge/elements.ts).
+export interface OwnedElements {
+  path: string; // the dotted element path, e.g. "permissions.ask"
+  values: unknown[]; // the elements conduct added and still owns
+  declined: unknown[]; // conduct's elements the user removed: never added back
+  createdArray: boolean; // conduct created the array
+}
+
+// What a run did at one element path: one per path the payload carries, and
+// one per path it released.
+export interface ElementOutcome {
+  file: string;
+  path: string;
+  added: unknown[];
+  dropped: unknown[];
+  found: unknown[];
+  userRemoved: unknown[]; // conduct's elements the user removed since the last run (now declined)
+  collision: boolean; // the path holds something other than a list: nothing added, nothing owned
 }
 
 export interface Artifact {
@@ -90,6 +118,10 @@ export interface PendingWrite {
   postSha: string | null; // the exact bytes about to be written; null: the file is deleted
   artifact?: Artifact; // kind "write": the entry to record once the write lands
   addedKeys?: string[]; // kind "write", config: the key paths this write adds or repairs
+  // kind "write", config: the array elements this write adds, per element path.
+  // The write reads as landed when every added key holds conduct's value and
+  // every added element is in the array at its path.
+  addedElements?: { path: string; values: unknown[] }[];
 }
 
 // The install profile. Enterprise adds the compliance layer (boundary rules,

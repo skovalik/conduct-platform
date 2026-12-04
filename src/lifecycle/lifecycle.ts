@@ -18,7 +18,15 @@ import {
 } from "node:fs";
 import { dirname, join, basename, relative, isAbsolute, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import type { Scope, ArtifactFormat, Artifact, InstallRecord, InstallProfile } from "./types.ts";
+import type {
+  Scope,
+  ArtifactFormat,
+  Artifact,
+  InstallRecord,
+  InstallProfile,
+  OwnedElements,
+  ElementOutcome,
+} from "./types.ts";
 import { hashCanonical, sha256 } from "./hash.ts";
 import {
   ledgeredWrite,
@@ -37,9 +45,10 @@ import {
 } from "./install-state.ts";
 import { collisionState } from "./collision.ts";
 import { upsertMarkdownRegion, removeMarkdownRegion } from "./merge/markdown.ts";
-import { mergeJsonWithRecord, removeJsonKeys, divergentOwnedPaths, type Json } from "./merge/json.ts";
-import { mergeTomlWithRecord, removeTomlKeys, divergentOwnedPathsToml } from "./merge/toml.ts";
+import { mergeJsonWithRecord, divergentOwnedPaths, type Json } from "./merge/json.ts";
+import { mergeTomlWithRecord, divergentOwnedPathsToml } from "./merge/toml.ts";
 import { ownedAfterCollisions, valueAtPath, deletePath, isPlainObject } from "./merge/deep-merge.ts";
+import { mergeElements, removeElements, pruneCreatedParents, elementsFromWholeLeaf } from "./merge/elements.ts";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 
 export interface PayloadArtifact {
@@ -48,6 +57,11 @@ export interface PayloadArtifact {
   markdownRegion?: string; // markdown: the region text to insert or replace
   json?: Json; // json: the object to merge in
   jsonKeyPaths?: string[]; // json: the dotted paths we own (for uninstall)
+  // json/toml: dotted paths whose array value conduct owns element by element
+  // (merge/elements.ts). They leave `json` before the whole-value merge, and
+  // `jsonKeyPaths` with every key path at or under them. On update, an element
+  // path the prior record owns that the payload no longer carries is released.
+  jsonElementPaths?: string[];
   // markdown: seed the file once (the memory index); see install's seed rules.
   seed?: boolean;
 }
@@ -111,6 +125,9 @@ export interface OpResult {
   // One entry per key listed in payload.removeOwned. The lifecycle adds no
   // notes for these; the caller words them.
   removed?: Array<{ path: string; key: string; outcome: RemovalOutcome }>;
+  // One per element path the payload carries, and one per released path, for
+  // callers that word their own notes.
+  elements?: ElementOutcome[];
 }
 
 function readFileOr(path: string, fallback: string): string {
@@ -183,12 +200,55 @@ export function isFound(a: Artifact): boolean {
   return a.origin === "found";
 }
 
-// Does the entry own any content in its file: region text (markdown) or key
-// paths (config)? A kept copy owns nothing.
+// Does an element entry own anything on disk: a value, or the array itself?
+function ownsElement(e: OwnedElements): boolean {
+  return e.values.length > 0 || e.createdArray;
+}
+
+// Does the entry own any content in its file: region text (markdown), or key
+// paths or array elements (config)? A kept copy owns nothing.
 export function ownsContent(a: Artifact): boolean {
   if (a.kept) return false;
   if (a.format === "markdown") return (a.region.recordedText ?? "") !== "";
-  return (a.region.keyPaths ?? []).length > 0;
+  return (a.region.keyPaths ?? []).length > 0 || (a.region.elements ?? []).some(ownsElement);
+}
+
+// Every parent of a dotted path, outermost first ("a.b.c": "a", "a.b").
+function parentsOf(path: string): string[] {
+  const parts = path.split(".");
+  return parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("."));
+}
+
+// The union of recorded parent paths, outermost first.
+function unionParents(a: string[], b: string[]): string[] {
+  const out = [...a];
+  for (const p of b) if (!out.includes(p)) out.push(p);
+  return out.sort((x, y) => x.split(".").length - y.split(".").length);
+}
+
+// The payload object without its element paths. deletePath folds a parent
+// that ends empty (`permissions: {}` once both rule lists are out), so the
+// whole-value merge never creates an empty parent itself.
+function withoutElementPaths(json: Json, elementPaths: string[]): Json {
+  if (elementPaths.length === 0) return json;
+  const out = structuredClone(json) as Json;
+  for (const e of elementPaths) deletePath(out, e.split("."));
+  return out;
+}
+
+// A release or a drop that took no rule off disk gets no note.
+function elementNotes(file: string, o: ElementOutcome, desiredCount: number): string[] {
+  const notes: string[] = [];
+  if (o.collision) notes.push(`${file}: ${o.path} is not a list; conduct added none of its ${desiredCount} rule(s) there`);
+  if (o.userRemoved.length > 0) {
+    notes.push(
+      `${file}: you removed ${o.userRemoved.length} of conduct's rule(s) from ${o.path}; conduct will not add them back`,
+    );
+  }
+  if (o.dropped.length > 0) {
+    notes.push(`${file}: removed conduct's ${o.dropped.length} rule(s) from ${o.path} (no longer selected)`);
+  }
+  return notes;
 }
 
 // install also serves as update: when a prior record exists, the recorded region
@@ -278,6 +338,8 @@ export function install(
   // Markdown files where an update added conduct's current block beside the
   // user's copy of an earlier one: one note for all of them, as above.
   const copyFiles: string[] = [];
+  // What each element path did this run (OpResult.elements).
+  const elementOutcomes: ElementOutcome[] = [];
   for (const pa of payload.artifacts) {
     // A path the user kept as theirs, or one this run could not confirm.
     if (rec.artifacts.some((a) => a.path === pa.path && a.kept)) {
@@ -296,6 +358,9 @@ export function install(
     // config: the key paths this write adds or repairs (its pending entry's
     // addedKeys).
     let writeKeys: string[] | undefined;
+    // config: the array elements this write adds (its pending entry's
+    // addedElements).
+    let writeElements: { path: string; values: unknown[] }[] | undefined;
     // The entry's origin: conduct's write, unless a config entry owns nothing
     // and relies on found keys.
     let origin: Artifact["origin"] = "written";
@@ -450,7 +515,13 @@ export function install(
       // recordedJson cannot attribute values, so it stays add-only and says so.
       const priorArt = prior?.artifacts.find((x) => x.path === pa.path);
       const merge = pa.format === "json" ? mergeJsonWithRecord : mergeTomlWithRecord;
-      const r = merge(existing, pa.json ?? {}, priorArt?.region.recordedJson);
+      // Element paths are owned element by element (merge/elements.ts): they
+      // leave the whole-value merge, the key paths and the carry list, so they
+      // never meet the found and put-back rules below.
+      const elementPaths = [...new Set(pa.jsonElementPaths ?? [])];
+      const atOrUnderElement = (k: string): boolean => elementPaths.some((e) => k === e || k.startsWith(e + "."));
+      const wholeJson = withoutElementPaths(pa.json ?? {}, elementPaths);
+      const r = merge(existing, wholeJson, priorArt?.region.recordedJson);
       if (r.status === "parse-conflict") {
         // The user's file is non-empty and unparseable (a trailing comma is
         // enough). Old behavior treated it as an empty base and WIPED it; now
@@ -482,16 +553,18 @@ export function install(
       // path, an ancestor, or a descendant disowns it, so uninstall can never
       // delete a value the user owns. The desired list alone recorded collided
       // keys as ours, and uninstall then deleted the user's values.
-      const newPaths = pa.jsonKeyPaths ?? [];
+      const newPaths = (pa.jsonKeyPaths ?? []).filter((k) => !atOrUnderElement(k));
       // Carry: an owned key this payload stopped shipping stays owned (so
       // uninstall still removes it) when it is still on disk with the value we
       // recorded. A changed value is the user's; a key listed for removal is
-      // the removal step's to decide, never carried.
+      // the removal step's to decide, never carried. A key at or under an
+      // element path is never carried: a leaf a prior record owned whole is
+      // converted to element ownership below.
       const removing = new Set(
         (payload.removeOwned ?? []).filter((ro) => ro.path === pa.path).flatMap((ro) => ro.keyPaths),
       );
       const dropped = (priorArt?.region.keyPaths ?? []).filter(
-        (k) => !newPaths.includes(k) && !removing.has(k),
+        (k) => !newPaths.includes(k) && !removing.has(k) && !atOrUnderElement(k),
       );
       let carried: string[] = [];
       const priorRecorded = priorArt?.region.recordedJson;
@@ -542,35 +615,116 @@ export function install(
         for (const k of putBack) setPath(mergedObj, k, valueAtPath(before, k));
         merged = serializeConfig(pa.format, mergedObj);
       }
+      // Elements, after the whole-value merge: each element path the payload
+      // carries is merged, and each one the prior record owns that the
+      // payload no longer carries is released (desired []). A record from
+      // before element ownership that owned the leaf whole is converted first.
+      const priorElements = priorArt?.region.elements ?? [];
+      const releasing = priorElements.filter((e) => !elementPaths.includes(e.path));
+      const ownedElements: OwnedElements[] = [];
+      let createdParents = [...(priorArt?.region.createdParents ?? [])];
+      let elementsAdded = 0;
+      let elementsRemoved = 0;
+      let elementsChanged = false;
+      const elNotes: string[] = []; // pushed after the merge note
+      if (elementPaths.length > 0 || releasing.length > 0 || createdParents.length > 0) {
+        const converted = new Map<string, OwnedElements>();
+        for (const k of (priorArt?.region.keyPaths ?? []).filter((k) => elementPaths.includes(k))) {
+          const c = elementsFromWholeLeaf(k, valueAtPath(priorRecorded ?? {}, k), valueAtPath(before, k));
+          if (!c) continue;
+          converted.set(k, c);
+          if (priorArt?.created) createdParents = unionParents(createdParents, parentsOf(k));
+        }
+        const obj = parseConfig(pa.format, merged) ?? {};
+        const snapshot = JSON.stringify(obj);
+        for (const ep of elementPaths) {
+          const dv = valueAtPath(pa.json ?? {}, ep);
+          const desired = Array.isArray(dv) ? dv : [];
+          const m = mergeElements(obj, ep, desired, priorElements.find((e) => e.path === ep) ?? converted.get(ep));
+          if (m.owned) ownedElements.push(m.owned);
+          createdParents = unionParents(createdParents, m.createdParents);
+          elementsAdded += m.added.length;
+          elementsRemoved += m.dropped.length;
+          const o: ElementOutcome = {
+            file: pa.path,
+            path: ep,
+            added: m.added,
+            dropped: m.dropped,
+            found: m.found,
+            userRemoved: m.userRemoved,
+            collision: m.collision,
+          };
+          elementOutcomes.push(o);
+          elNotes.push(...elementNotes(pa.path, o, new Set(desired.map((v) => JSON.stringify(v))).size));
+        }
+        for (const e of releasing) {
+          const m = mergeElements(obj, e.path, [], e);
+          elementsRemoved += m.dropped.length;
+          const o: ElementOutcome = {
+            file: pa.path,
+            path: e.path,
+            added: [],
+            dropped: m.dropped,
+            found: [],
+            userRemoved: [],
+            collision: false,
+          };
+          elementOutcomes.push(o);
+          elNotes.push(...elementNotes(pa.path, o, 0));
+        }
+        // Once per artifact, after every element path: created parents that
+        // end empty go.
+        createdParents = pruneCreatedParents(obj, createdParents).kept;
+        // A deleted empty array or parent changes the file with no value
+        // counted, so the change itself is compared too.
+        elementsChanged = JSON.stringify(obj) !== snapshot;
+        if (elementsChanged) merged = serializeConfig(pa.format, obj);
+      }
       // "Nothing changed" comes from the merge outcome, never from comparing
       // serializations (smol-toml writes sub-tables after plain values, so key
       // order alone would read as a change). With nothing added or repaired, the
       // existing bytes stay, formatting and TOML comments included. That covers
-      // a file where every desired path was found or put back.
-      if (existing.trim() !== "" && addedKeys.length === 0 && replacedKeys.length === 0) merged = existing;
+      // a file where every desired path was found or put back, and an array
+      // where every element was found or declined.
+      if (existing.trim() !== "" && addedKeys.length === 0 && replacedKeys.length === 0 && !elementsChanged) {
+        merged = existing;
+      }
+      // The pending entry's addedKeys stay key paths; the elements this write
+      // adds go in addedElements, so the resolver confirms both.
       writeKeys = [...addedKeys, ...replacedKeys];
+      writeElements = elementOutcomes
+        .filter((o) => o.file === pa.path && o.added.length > 0)
+        .map((o) => ({ path: o.path, values: [...o.added] }));
       const carriedOwned = carried.filter((k) => owned.includes(k));
       // Counted over the new paths only, so the note never prints a negative.
       const disownedCount = newPaths.length - ownedAfterCollisions(newPaths, r.collisions).length;
-      const recordedJson = structuredClone(pa.json ?? {}) as Json;
+      // The object the whole-value merge merged in: the element paths are out.
+      const recordedJson = structuredClone(wholeJson) as Json;
       for (const k of carriedOwned) setPath(recordedJson, k, structuredClone(valueAtPath(priorRecorded!, k)));
       region = {
         format: pa.format,
         keyPaths: owned,
         recordedJson,
         ...(foundPaths.length > 0 ? { foundKeyPaths: foundPaths } : {}),
+        ...(ownedElements.length > 0 ? { elements: ownedElements } : {}),
+        ...(createdParents.length > 0 ? { createdParents } : {}),
         hash: hashCanonical(JSON.stringify(pa.json ?? {})),
       };
       // An entry that owns nothing and relies on found keys is found; one that
-      // owns some keys is conduct's write, with its found keys listed.
-      origin = owned.length === 0 && foundPaths.length > 0 ? "found" : "written";
+      // owns some keys or elements is conduct's write, with its found keys listed.
+      origin = owned.length === 0 && !ownedElements.some(ownsElement) && foundPaths.length > 0 ? "found" : "written";
       // Found paths, and put-back paths with no collision, count as already in
       // place; a put-back path with a collision counts as collided.
       const inPlace = foundPaths.length + putBack.filter((k) => ownedAfterCollisions([k], r.collisions).length === 1).length;
-      const repaired = replacedKeys.length ? `, repaired ${replacedKeys.length} owned` : "";
+      // Elements added count as added, and elements removed as repaired.
+      const repairedCount = replacedKeys.length + elementsRemoved;
+      const repaired = repairedCount ? `, repaired ${repairedCount} owned` : "";
       const disowned = disownedCount ? `, ${disownedCount} collided key(s) stay the user's` : "";
       const already = inPlace ? `, ${inPlace} key(s) already in place stay the user's` : "";
-      notes.push(`${cs}: merged ${addedKeys.length} ${pa.format} key(s)${repaired}${disowned}${already} into ${pa.path}`);
+      notes.push(
+        `${cs}: merged ${addedKeys.length + elementsAdded} ${pa.format} key(s)${repaired}${disowned}${already} into ${pa.path}`,
+      );
+      notes.push(...elNotes);
       if (carriedOwned.length > 0) {
         notes.push(
           `carried ${carriedOwned.length} owned key(s) no longer shipped in ${pa.path}; uninstall still removes them: ${carriedOwned.slice(0, 3).join(", ")}`,
@@ -620,6 +774,7 @@ export function install(
         postSha: sha256(content),
         artifact: entry,
         ...(writeKeys ? { addedKeys: writeKeys } : {}),
+        ...(writeElements && writeElements.length > 0 ? { addedElements: writeElements } : {}),
       },
       () => {
         writeAtomic(pa.path, content);
@@ -645,6 +800,87 @@ export function install(
       `found: ${copyFiles.length} file(s) hold your copy of conduct's earlier text (${copyFiles.slice(0, 3).join(", ")}); ` +
         `it stays yours, and conduct added its current text beside it. Delete your copy if you no longer want it.`,
     );
+  }
+
+  // The release pass: a config file that left the payload releases every
+  // element path its prior entry owns (conduct's rules come out, declined
+  // empties), then its created parents that end empty go. After every
+  // artifact, before the removal step. Key paths in the file are untouched:
+  // update stays add-only for keys. A file conduct created that ends empty is
+  // deleted, as the removal step deletes one.
+  const inPayload = new Set(payload.artifacts.map((a) => a.path));
+  for (const priorArt of prior?.artifacts ?? []) {
+    if (inPayload.has(priorArt.path) || (priorArt.format !== "json" && priorArt.format !== "toml")) continue;
+    const entry = rec.artifacts.find((a) => a.path === priorArt.path);
+    if (!entry) continue;
+    const owned = entry.region.elements ?? [];
+    const parents = entry.region.createdParents ?? [];
+    if (owned.length === 0 && parents.length === 0) continue;
+    const before = readFileOr(entry.path, "");
+    const obj = parseConfig(entry.format, before);
+    if (!obj) {
+      // Unparseable: the file and its entry stay exactly as they are.
+      notes.push(`conflict: ${entry.path} could not be parsed; conduct's rules there were not removed`);
+      continue;
+    }
+    const snapshot = JSON.stringify(obj);
+    for (const e of owned) {
+      const m = mergeElements(obj, e.path, [], e);
+      const o: ElementOutcome = {
+        file: entry.path,
+        path: e.path,
+        added: [],
+        dropped: m.dropped,
+        found: [],
+        userRemoved: [],
+        collision: false,
+      };
+      elementOutcomes.push(o);
+      notes.push(...elementNotes(entry.path, o, 0));
+    }
+    const kept = pruneCreatedParents(obj, parents).kept;
+    // The entry after the release. Never mutate an object the prior record
+    // shares, and never change the record before the file write lands.
+    const next: Artifact = { ...entry, region: { ...entry.region } };
+    delete next.region.elements;
+    if (kept.length > 0) next.region.createdParents = kept;
+    else delete next.region.createdParents;
+    const out = serializeConfig(entry.format, obj);
+    if (JSON.stringify(obj) === snapshot || !existsSync(entry.path)) {
+      upsertArtifact(rec, next);
+      upsertInstall(state, rec);
+      writeState(state, statePath);
+    } else if (entry.created && contentEmpty(entry.format, out)) {
+      ledgeredWrite(
+        state,
+        rec,
+        statePath,
+        { path: entry.path, kind: "remove", preSha: sha256(before), postSha: null },
+        () => {
+          rmSync(entry.path);
+          pruneEmptyDirs(dirname(entry.path), payload.root);
+        },
+        hooks,
+      );
+    } else {
+      ledgeredWrite(
+        state,
+        rec,
+        statePath,
+        {
+          path: entry.path,
+          kind: "write",
+          preSha: sha256(before),
+          postSha: sha256(out),
+          artifact: { ...next, sha256: hashCanonical(out) },
+        },
+        () => {
+          writeAtomic(entry.path, out);
+          return { sha256: hashCanonical(readFileOr(entry.path, "")) };
+        },
+        hooks,
+      );
+    }
   }
 
   // The removal step (removeOwned): after every artifact, before the commit
@@ -738,6 +974,7 @@ export function install(
     collisions,
     notes,
     ...(payload.removeOwned ? { removed } : {}),
+    ...(elementOutcomes.length > 0 ? { elements: elementOutcomes } : {}),
   };
 }
 
@@ -916,17 +1153,18 @@ export function uninstall(
       finish(r.merged, "region");
     } else if (a.format === "json" || a.format === "toml") {
       const owned = a.region.keyPaths ?? [];
-      // Owning nothing (every key collided at install): never rewrite the
-      // user's file just to remove nothing; re-serializing clobbers their
-      // formatting (and TOML comments).
-      if (owned.length === 0) {
+      const elements = a.region.elements ?? [];
+      // Owning nothing (every key collided at install, and no element is
+      // owned): never rewrite the user's file just to remove nothing;
+      // re-serializing clobbers their formatting (and TOML comments).
+      if (owned.length === 0 && !elements.some(ownsElement)) {
         notes.push(`owned nothing in ${a.path}; file untouched`);
         continue;
       }
       // A record predating recorded values cannot attribute what is ours:
       // deleting owned paths blindly was exactly the delete-user-data bug.
       // Keep, flag, and name the repair path.
-      if (!a.region.recordedJson) {
+      if (owned.length > 0 && !a.region.recordedJson) {
         conflicts.push(a.path);
         notes.push(
           `conflict: ${a.path} cannot attribute owned values (record predates recorded values); run update first, then uninstall`,
@@ -934,10 +1172,11 @@ export function uninstall(
         keepRetained(a);
         continue;
       }
+      // Divergence is checked over owned keys only: elements cannot diverge.
       const div =
         a.format === "json"
-          ? divergentOwnedPaths(existing, owned, a.region.recordedJson)
-          : divergentOwnedPathsToml(existing, owned, a.region.recordedJson);
+          ? divergentOwnedPaths(existing, owned, a.region.recordedJson ?? {})
+          : divergentOwnedPathsToml(existing, owned, a.region.recordedJson ?? {});
       if (div.status === "parse-conflict") {
         conflicts.push(a.path);
         notes.push(`conflict: ${a.path} (existing content could not be parsed; left untouched)`);
@@ -952,15 +1191,27 @@ export function uninstall(
         keepRetained(a);
         continue;
       }
-      const rm =
-        a.format === "json"
-          ? removeJsonKeys(existing, owned)
-          : removeTomlKeys(existing, owned);
-      if (!rm.changed) {
+      // The owned keys and the owned elements come out in one parse and one
+      // write. Then each parent conduct created that ends empty goes; a parent
+      // the user had is never recorded, so it stays even when empty.
+      const base = parseConfig(a.format, existing);
+      if (!base) {
         notes.push(`nothing of ours present in ${a.path}; file untouched`);
         continue;
       }
-      finish(rm.merged, "keys");
+      const snapshot = JSON.stringify(base);
+      for (const k of owned) deletePath(base, k.split("."));
+      const afterKeys = JSON.stringify(base);
+      for (const e of elements) removeElements(base, e);
+      pruneCreatedParents(base, a.region.createdParents ?? []);
+      const afterAll = JSON.stringify(base);
+      if (afterAll === snapshot) {
+        notes.push(`nothing of ours present in ${a.path}; file untouched`);
+        continue;
+      }
+      const keysOut = afterKeys !== snapshot;
+      const rulesOut = afterAll !== afterKeys;
+      finish(serializeConfig(a.format, base), keysOut && rulesOut ? "keys and rules" : rulesOut ? "rules" : "keys");
     }
   }
 

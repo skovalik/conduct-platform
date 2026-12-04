@@ -134,3 +134,129 @@ test("a Codex SessionStart array the user added to is a collision and stays the 
   assert.deepEqual(out.collisions, ["hooks.SessionStart"]);
   assert.deepEqual(target.hooks.SessionStart, users);
 });
+
+// ---------- Ownership model Task 3: element-level ownership of array values ----------
+
+// elements.ts is reached through a dynamic import, so a run before it exists
+// fails on this assertion, not on a load error.
+async function el(): Promise<typeof import("./elements.ts")> {
+  const m = await import("./elements.ts").catch(() => undefined);
+  assert.ok(m, "src/lifecycle/merge/elements.ts exists");
+  return m;
+}
+
+const WEB = ["WebFetch", "WebSearch"];
+
+test("elements: an absent array is created and owned, and the parents it needed are returned", async () => {
+  const { mergeElements } = await el();
+  const obj: Record<string, unknown> = {};
+  const r = mergeElements(obj, "permissions.ask", [...WEB, "WebFetch"], undefined);
+  assert.deepEqual(obj, { permissions: { ask: WEB } }, "duplicates dropped");
+  assert.deepEqual(r.added, WEB);
+  assert.deepEqual(r.createdParents, ["permissions"]);
+  assert.equal(r.collision, false);
+  assert.deepEqual(r.owned, { path: "permissions.ask", values: WEB, declined: [], createdArray: true });
+});
+
+test("elements: conduct's rules join a user's array, and only the added ones are owned", async () => {
+  const { mergeElements } = await el();
+  const obj: Record<string, unknown> = { permissions: { ask: ["Bash(rm:*)", "WebSearch"] } };
+  const r = mergeElements(obj, "permissions.ask", WEB, undefined);
+  assert.deepEqual(obj, { permissions: { ask: ["Bash(rm:*)", "WebSearch", "WebFetch"] } }, "appended at the end");
+  assert.deepEqual(r.added, ["WebFetch"]);
+  assert.deepEqual(r.found, ["WebSearch"], "the user's own copy is found");
+  assert.deepEqual(r.createdParents, []);
+  assert.deepEqual(r.owned, { path: "permissions.ask", values: ["WebFetch"], declined: [], createdArray: false });
+});
+
+test("elements: a non-array value is a collision and stays", async () => {
+  const { mergeElements } = await el();
+  const obj: Record<string, unknown> = { permissions: { ask: "WebFetch" } };
+  const r = mergeElements(obj, "permissions.ask", WEB, {
+    path: "permissions.ask",
+    values: ["WebSearch"],
+    declined: ["X"],
+    createdArray: true,
+  });
+  assert.deepEqual(obj, { permissions: { ask: "WebFetch" } }, "nothing changes on disk");
+  assert.equal(r.collision, true);
+  assert.equal(r.owned, undefined, "nothing owned, the prior's values and flags go");
+  assert.deepEqual(r.added, []);
+  const parent: Record<string, unknown> = { permissions: "x" };
+  const p = mergeElements(parent, "permissions.ask", WEB, undefined);
+  assert.deepEqual(parent, { permissions: "x" }, "a parent that is not an object is a collision too");
+  assert.equal(p.collision, true);
+  assert.deepEqual(p.createdParents, []);
+  assert.equal(p.owned, undefined);
+});
+
+test("elements: an owned rule no longer shipped is removed, and the user's stay", async () => {
+  const { mergeElements } = await el();
+  const obj: Record<string, unknown> = { permissions: { ask: ["Mine", "A", "B"] } };
+  const prior = { path: "permissions.ask", values: ["A", "B"], declined: [], createdArray: false };
+  const r = mergeElements(obj, "permissions.ask", ["A"], prior);
+  assert.deepEqual(obj, { permissions: { ask: ["Mine", "A"] } });
+  assert.deepEqual(r.dropped, ["B"]);
+  assert.deepEqual(r.owned?.values, ["A"]);
+});
+
+test("elements: an owned rule the user removed is declined and never added back", async () => {
+  const { mergeElements } = await el();
+  const obj: Record<string, unknown> = { permissions: { ask: ["A"] } }; // the user deleted B
+  const prior = { path: "permissions.ask", values: ["A", "B"], declined: [], createdArray: true };
+  const r1 = mergeElements(obj, "permissions.ask", ["A", "B"], prior);
+  assert.deepEqual(obj, { permissions: { ask: ["A"] } }, "B is not added back");
+  assert.deepEqual(r1.userRemoved, ["B"], "the first run reports it");
+  assert.deepEqual(r1.owned, { path: "permissions.ask", values: ["A"], declined: ["B"], createdArray: true });
+  const r2 = mergeElements(obj, "permissions.ask", ["A", "B"], r1.owned);
+  assert.deepEqual(obj, { permissions: { ask: ["A"] } }, "still not added back");
+  assert.deepEqual(r2.userRemoved, [], "the second run does not report it again");
+  assert.deepEqual(r2.added, []);
+  assert.deepEqual(r2.owned?.declined, ["B"]);
+});
+
+test("elements: removal deletes an array conduct created, and pruneCreatedParents deletes only recorded parents that end empty", async () => {
+  const { removeElements, pruneCreatedParents } = await el();
+  const owned = { path: "permissions.ask", values: WEB, declined: [], createdArray: true };
+  const a: Record<string, unknown> = { permissions: { ask: [...WEB] } };
+  const ra = removeElements(a, owned);
+  assert.deepEqual(ra, { removed: WEB, deletedKey: true });
+  assert.deepEqual(a, { permissions: {} }, "parents are not touched by removeElements");
+  assert.deepEqual(pruneCreatedParents(a, ["permissions"]), { deleted: ["permissions"], kept: [] });
+  assert.deepEqual(a, {});
+  const b: Record<string, unknown> = { permissions: { ask: [...WEB] } };
+  removeElements(b, owned);
+  assert.deepEqual(pruneCreatedParents(b, []), { deleted: [], kept: [] });
+  assert.deepEqual(b, { permissions: {} }, "the user's own permissions object stays");
+});
+
+test("elements: a record that owned the whole array converts", async () => {
+  const { elementsFromWholeLeaf } = await el();
+  assert.deepEqual(elementsFromWholeLeaf("permissions.ask", ["A", "B"], ["A", "U"]), {
+    path: "permissions.ask",
+    values: ["A"],
+    declined: ["B"],
+    createdArray: true,
+  });
+  assert.equal(elementsFromWholeLeaf("permissions.ask", ["A"], "A"), undefined, "not a list on disk");
+  assert.equal(elementsFromWholeLeaf("permissions.ask", ["A"], undefined), undefined, "gone from disk");
+});
+
+test("elements: desired [] releases the path", async () => {
+  const { mergeElements, pruneCreatedParents } = await el();
+  const mine: Record<string, unknown> = { permissions: { ask: ["Mine", "A"] } };
+  const r = mergeElements(mine, "permissions.ask", [], {
+    path: "permissions.ask",
+    values: ["A"],
+    declined: ["B"],
+    createdArray: false,
+  });
+  assert.deepEqual(mine, { permissions: { ask: ["Mine"] } }, "the user's rule stays");
+  assert.deepEqual(r.dropped, ["A"]);
+  assert.equal(r.owned, undefined, "declined empties with the path");
+  const ours: Record<string, unknown> = { permissions: { ask: ["A"] } };
+  mergeElements(ours, "permissions.ask", [], { path: "permissions.ask", values: ["A"], declined: [], createdArray: true });
+  assert.deepEqual(ours, { permissions: {} }, "a created array that ends empty is deleted; parents are not touched here");
+  pruneCreatedParents(ours, ["permissions"]);
+  assert.deepEqual(ours, {}, "a created parent that ends empty is deleted");
+});

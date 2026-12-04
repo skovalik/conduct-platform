@@ -29,7 +29,13 @@ import type { InstallState, InstallRecord } from "./types.ts";
 // So does content found in place: artifacts gained `origin` ("written",
 // "found" or "adopted"; absent reads as "written"), and regions gained
 // `foundText` (markdown) and `foundKeyPaths` (config), conduct's content the
-// file already held, which the install relies on and owns none of.
+// file already held, which the install relies on and owns none of. So does
+// element ownership of array values: regions gained `elements` (per element
+// path, the values conduct added and owns, the ones the user removed and
+// conduct declines, and whether conduct created the array) and
+// `createdParents` (the parent objects conduct created for those paths), and
+// pending writes gained `addedElements` (the array elements a config write
+// adds, per element path, so a landed write the user then edited is confirmed).
 // All additions optional; older records read
 // fine. writeState stamps the current version on every write, so an upgraded
 // file declares the shape it actually holds.

@@ -17,7 +17,12 @@ import {
 } from "../manifest/manifest.ts";
 import { formatFor } from "../emit/generate.ts";
 import type { PayloadArtifact } from "../lifecycle/lifecycle.ts";
-import type { Json } from "../lifecycle/merge/deep-merge.ts";
+import { valueAtPath, type Json } from "../lifecycle/merge/deep-merge.ts";
+
+// The array values conduct owns element by element: its rules join a user's
+// own list there, and uninstall takes out only conduct's. A new element path
+// is one entry here.
+export const ELEMENT_OWNED_PATHS = ["permissions.allow", "permissions.ask", "permissions.deny"];
 
 function leafPaths(obj: Json, prefix: string, out: string[]): void {
   for (const k of Object.keys(obj)) {
@@ -64,7 +69,17 @@ export function payloadFromEmitted(files: string[]): PayloadArtifact[] {
         }
       }
       leafPaths(rest, "", keyPaths);
-      artifacts.push({ path, format: fmt, json: obj, jsonKeyPaths: keyPaths });
+      // A JSON artifact's element paths (those present) are owned element by
+      // element, so they are not key paths.
+      const elementPaths = fmt === "json" ? ELEMENT_OWNED_PATHS.filter((p) => valueAtPath(obj, p) !== undefined) : [];
+      const ownedKeys = keyPaths.filter((k) => !elementPaths.some((e) => k === e || k.startsWith(e + ".")));
+      artifacts.push({
+        path,
+        format: fmt,
+        json: obj,
+        jsonKeyPaths: ownedKeys,
+        ...(elementPaths.length > 0 ? { jsonElementPaths: elementPaths } : {}),
+      });
     }
   }
   return artifacts;

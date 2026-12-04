@@ -906,6 +906,27 @@ test("enterprise claude install writes the settings fragment and the disclosure 
   rmSync(dest, { recursive: true, force: true });
 });
 
+test("enterprise: the ask-first web tools join a user's own permissions.ask", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = {
+    root: dest, scope: "project" as const, harness: "claude", tokenMap: ENTERPRISE_TOKENS,
+    tiers: ["core" as const], acceptedTools: [], committedAt: "2026-06-16",
+    packageRoot: REPO, statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+    profile: "enterprise" as const,
+  };
+  const seedObj = { permissions: { ask: ["Bash(rm:*)"] } };
+  mkdirSync(join(dest, ".claude"), { recursive: true });
+  writeFileSync(join(dest, ".claude", "settings.json"), JSON.stringify(seedObj, null, 2) + "\n", "utf8");
+  const r = runSetup(base);
+  assert.ok(r.verify?.allPass, "green: " + JSON.stringify(r.verify?.checks));
+  const cfg = JSON.parse(readFileSync(join(dest, ".claude", "settings.json"), "utf8"));
+  assert.deepEqual(cfg.permissions.ask, ["Bash(rm:*)", "WebFetch", "WebSearch"], "all three rules");
+  runVerb("uninstall", base);
+  assert.deepEqual(JSON.parse(readFileSync(join(dest, ".claude", "settings.json"), "utf8")), seedObj);
+  rmSync(dest, { recursive: true, force: true });
+});
+
 test("blocked-server probe: a surviving blocked server in a dest config fails the gate and doctor", () => {
   const dest = destDir();
   const statePath = join(dest, "_state.json");

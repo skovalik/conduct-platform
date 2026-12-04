@@ -1854,3 +1854,293 @@ test("found: a payload change never rewrites a found value", () => {
   assert.ok(!((e.region["foundKeyPaths"] as string[] | undefined) ?? []).includes("mcpServers.recall"), "not found");
   rmSync(dir, { recursive: true, force: true });
 });
+
+// ---------- Ownership model Task 3: element-level ownership of array values ----------
+
+const WEB_RULES = ["WebFetch", "WebSearch"];
+
+function settingsAt(dir: string): string {
+  return join(dir, ".claude", "settings.json");
+}
+
+// One settings artifact. jsonElementPaths rides a cast, so a run before the
+// field exists fails on its assertions, not on a type.
+function elPayload(
+  dir: string,
+  json: Record<string, unknown>,
+  elementPaths: string[] | undefined,
+  keyPaths: string[] = [],
+): Payload {
+  const art = {
+    path: settingsAt(dir),
+    format: "json",
+    json,
+    jsonKeyPaths: keyPaths,
+    ...(elementPaths ? { jsonElementPaths: elementPaths } : {}),
+  } as Payload["artifacts"][number];
+  return { harness: "claude", scope: "project", root: dir, formatVersion: "0.0.0", tokenMap: {}, artifacts: [art] };
+}
+
+function emptyPayload(dir: string): Payload {
+  return { harness: "claude", scope: "project", root: dir, formatVersion: "0.0.0", tokenMap: {}, artifacts: [] };
+}
+
+function seedJson(path: string, obj: unknown): string {
+  const text = JSON.stringify(obj, null, 2) + "\n";
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, text, "utf8");
+  return text;
+}
+
+function readSettings(dir: string): { permissions?: Record<string, unknown> } & Record<string, unknown> {
+  return JSON.parse(readFileSync(settingsAt(dir), "utf8"));
+}
+
+type Outcome = { file: string; path: string; added: unknown[]; dropped: unknown[]; found: unknown[]; userRemoved: unknown[]; collision: boolean };
+
+function outcomes(r: unknown): Outcome[] {
+  return ((r as Loose)["elements"] as Outcome[] | undefined) ?? [];
+}
+
+function elementsOf(statePath: string, dir: string): Array<{ path: string; values: unknown[]; declined: unknown[]; createdArray: boolean }> {
+  const e = entriesAt(statePath, settingsAt(dir))[0];
+  return (e?.region["elements"] as Array<{ path: string; values: unknown[]; declined: unknown[]; createdArray: boolean }> | undefined) ?? [];
+}
+
+test("elements: a user's permissions.ask comes back byte for byte, through uninstall's early exit", () => {
+  const { dir, statePath } = tmp();
+  const seed = seedJson(settingsAt(dir), { permissions: { ask: ["Bash(rm:*)"] } });
+  install(elPayload(dir, { permissions: { ask: WEB_RULES } }, ["permissions.ask"]), DATE, statePath);
+  assert.deepEqual(readSettings(dir).permissions?.["ask"], ["Bash(rm:*)", "WebFetch", "WebSearch"]);
+  const u = uninstall(dir, "claude", {}, statePath);
+  assert.equal(u.conflicts.length, 0, JSON.stringify(u.notes));
+  assert.equal(readFileSync(settingsAt(dir), "utf8"), seed, "the seed byte for byte");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("elements: a rule the user adds beside conduct's survives uninstall without a conflict", () => {
+  const { dir, statePath } = tmp();
+  install(elPayload(dir, { permissions: { ask: WEB_RULES } }, ["permissions.ask"], ["permissions.ask"]), DATE, statePath);
+  const cfg = readSettings(dir);
+  (cfg.permissions!["ask"] as string[]).push("Bash(git push:*)");
+  writeFileSync(settingsAt(dir), JSON.stringify(cfg, null, 2) + "\n", "utf8");
+  const u = uninstall(dir, "claude", {}, statePath);
+  assert.deepEqual(u.conflicts, [], JSON.stringify(u.notes));
+  assert.deepEqual(readSettings(dir), { permissions: { ask: ["Bash(git push:*)"] } });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("elements: an update converts a whole-array record the user changed, and uninstall keeps the user's rule", () => {
+  const { dir, statePath } = tmp();
+  install(elPayload(dir, { permissions: { ask: WEB_RULES } }, undefined, ["permissions.ask"]), DATE, statePath);
+  const cfg = readSettings(dir);
+  (cfg.permissions!["ask"] as string[]).push("Bash(git push:*)");
+  writeFileSync(settingsAt(dir), JSON.stringify(cfg, null, 2) + "\n", "utf8");
+  install(elPayload(dir, { permissions: { ask: WEB_RULES } }, ["permissions.ask"]), DATE, statePath);
+  const u = uninstall(dir, "claude", {}, statePath);
+  assert.deepEqual(u.conflicts, [], JSON.stringify(u.notes));
+  assert.deepEqual(readSettings(dir), { permissions: { ask: ["Bash(git push:*)"] } });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("elements: an update with no user change converts a whole-array record, and a rule added afterwards survives uninstall", () => {
+  const { dir, statePath } = tmp();
+  install(elPayload(dir, { permissions: { ask: WEB_RULES } }, undefined, ["permissions.ask"]), DATE, statePath);
+  const up = install(elPayload(dir, { permissions: { ask: WEB_RULES } }, ["permissions.ask"]), DATE, statePath);
+  assert.ok(!up.notes.some((n) => /^carried /.test(n) && n.includes("permissions.ask")), JSON.stringify(up.notes));
+  const e = entriesAt(statePath, settingsAt(dir))[0]!;
+  assert.ok(!((e.region["keyPaths"] as string[] | undefined) ?? []).includes("permissions.ask"), JSON.stringify(e.region));
+  const cfg = readSettings(dir);
+  (cfg.permissions!["ask"] as string[]).push("Bash(git push:*)");
+  writeFileSync(settingsAt(dir), JSON.stringify(cfg, null, 2) + "\n", "utf8");
+  const u = uninstall(dir, "claude", {}, statePath);
+  assert.deepEqual(u.conflicts, [], JSON.stringify(u.notes));
+  assert.deepEqual(readSettings(dir), { permissions: { ask: ["Bash(git push:*)"] } });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("elements: a rule the user deleted stays deleted through two updates, and the run reports it", () => {
+  const { dir, statePath } = tmp();
+  const p = elPayload(dir, { permissions: { ask: WEB_RULES } }, ["permissions.ask"]);
+  install(p, DATE, statePath);
+  writeFileSync(settingsAt(dir), JSON.stringify({ permissions: { ask: ["WebFetch"] } }, null, 2) + "\n", "utf8");
+  const u1 = install(p, DATE, statePath);
+  assert.deepEqual(outcomes(u1)[0]?.userRemoved, ["WebSearch"], JSON.stringify(outcomes(u1)));
+  assert.ok(u1.notes.some((n) => /will not add them back/.test(n)), JSON.stringify(u1.notes));
+  assert.deepEqual(readSettings(dir).permissions?.["ask"], ["WebFetch"]);
+  const u2 = install(p, DATE, statePath);
+  assert.deepEqual(readSettings(dir).permissions?.["ask"], ["WebFetch"], "still absent after the second update");
+  assert.deepEqual(outcomes(u2)[0]?.userRemoved, [], "reported once");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("elements: an update releases an element path the artifact no longer carries", () => {
+  const { dir, statePath } = tmp();
+  seedJson(settingsAt(dir), { permissions: { deny: ["Mine"] } });
+  install(
+    elPayload(dir, { permissions: { ask: ["A"], deny: ["D"] } }, ["permissions.ask", "permissions.deny"]),
+    DATE,
+    statePath,
+  );
+  assert.deepEqual(readSettings(dir).permissions?.["deny"], ["Mine", "D"]);
+  const up = install(elPayload(dir, { permissions: { ask: ["A"] } }, ["permissions.ask"]), DATE, statePath);
+  assert.deepEqual(readSettings(dir).permissions, { deny: ["Mine"], ask: ["A"] }, "conduct's deny rule goes, the user's stays");
+  assert.ok(
+    up.notes.some((n) => n === `${settingsAt(dir)}: removed conduct's 1 rule(s) from permissions.deny (no longer selected)`),
+    JSON.stringify(up.notes),
+  );
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("elements: an update releases the element paths of a settings file that left the payload, and deletes the file conduct created once empty", () => {
+  const { dir, statePath } = tmp();
+  install(elPayload(dir, { permissions: { ask: WEB_RULES } }, ["permissions.ask"]), DATE, statePath);
+  assert.ok(existsSync(settingsAt(dir)));
+  const up = install(emptyPayload(dir), DATE, statePath);
+  assert.ok(!existsSync(settingsAt(dir)), "the file conduct created is gone: " + JSON.stringify(up.notes));
+  assert.deepEqual(entriesAt(statePath, settingsAt(dir)), [], "its entry leaves the record");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("elements: uninstall keeps a key the user added inside a parent conduct created", () => {
+  const { dir, statePath } = tmp();
+  install(elPayload(dir, { permissions: { ask: WEB_RULES } }, ["permissions.ask"]), DATE, statePath);
+  assert.deepEqual(entriesAt(statePath, settingsAt(dir))[0]?.region["createdParents"], ["permissions"]);
+  const cfg = readSettings(dir);
+  cfg.permissions!["defaultMode"] = "plan";
+  writeFileSync(settingsAt(dir), JSON.stringify(cfg, null, 2) + "\n", "utf8");
+  uninstall(dir, "claude", {}, statePath);
+  assert.deepEqual(readSettings(dir), { permissions: { defaultMode: "plan" } });
+  rmSync(dir, { recursive: true, force: true });
+
+  const b = tmp();
+  install(elPayload(b.dir, { permissions: { ask: WEB_RULES } }, ["permissions.ask"]), DATE, b.statePath);
+  uninstall(b.dir, "claude", {}, b.statePath);
+  assert.ok(!existsSync(settingsAt(b.dir)), "with no addition, the file is deleted");
+  rmSync(b.dir, { recursive: true, force: true });
+});
+
+test("elements: a path that is not a list gets an outcome with collision, and a note", () => {
+  for (const seedObj of [{ permissions: { ask: "WebFetch" } }, { permissions: "x" }]) {
+    const { dir, statePath } = tmp();
+    const seed = seedJson(settingsAt(dir), seedObj);
+    const r = install(elPayload(dir, { permissions: { ask: WEB_RULES } }, ["permissions.ask"]), DATE, statePath);
+    assert.equal(readFileSync(settingsAt(dir), "utf8"), seed, "byte-identical");
+    const o = outcomes(r).find((x) => x.path === "permissions.ask");
+    assert.equal(o?.collision, true, JSON.stringify(outcomes(r)));
+    assert.deepEqual(o?.added, []);
+    assert.ok(!elementsOf(statePath, dir).some((x) => x.path === "permissions.ask"), "nothing owned");
+    assert.equal(entriesAt(statePath, settingsAt(dir))[0]?.region["createdParents"], undefined, "no created parents");
+    assert.ok(
+      r.notes.some((n) => /permissions\.ask is not a list; conduct added none of its 2 rule\(s\) there/.test(n)),
+      JSON.stringify(r.notes),
+    );
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("elements: an update that drops rules on a path that stays removes them, with the no-longer-selected note", () => {
+  const { dir, statePath } = tmp();
+  install(elPayload(dir, { permissions: { ask: ["A", "B"] } }, ["permissions.ask"]), DATE, statePath);
+  const up = install(elPayload(dir, { permissions: { ask: ["A"] } }, ["permissions.ask"]), DATE, statePath);
+  assert.deepEqual(readSettings(dir).permissions?.["ask"], ["A"]);
+  assert.deepEqual(outcomes(up)[0]?.dropped, ["B"], JSON.stringify(outcomes(up)));
+  assert.ok(
+    up.notes.some((n) => /removed conduct's 1 rule\(s\) from permissions\.ask \(no longer selected\)/.test(n)),
+    JSON.stringify(up.notes),
+  );
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("elements: a declined rule that is deselected and selected again is added back", () => {
+  const { dir, statePath } = tmp();
+  const both = elPayload(dir, { permissions: { ask: ["A", "B"] } }, ["permissions.ask"]);
+  const onlyA = elPayload(dir, { permissions: { ask: ["A"] } }, ["permissions.ask"]);
+  install(both, DATE, statePath);
+  writeFileSync(settingsAt(dir), JSON.stringify({ permissions: { ask: ["A"] } }, null, 2) + "\n", "utf8");
+  install(both, DATE, statePath);
+  assert.deepEqual(elementsOf(statePath, dir)[0]?.declined, ["B"], "declined");
+  install(onlyA, DATE, statePath);
+  assert.deepEqual(elementsOf(statePath, dir)[0]?.declined, [], "B leaves declined");
+  install(both, DATE, statePath);
+  assert.deepEqual(readSettings(dir).permissions?.["ask"], ["A", "B"], "B is added back");
+  assert.deepEqual(elementsOf(statePath, dir)[0]?.values, ["A", "B"], "and owned");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const ASK_DENY = { permissions: { ask: ["A"], deny: ["D"] } };
+
+test("elements: two paths created together share one recorded parent, and uninstall deletes the file", () => {
+  const { dir, statePath } = tmp();
+  install(elPayload(dir, ASK_DENY, ["permissions.ask", "permissions.deny"]), DATE, statePath);
+  assert.deepEqual(entriesAt(statePath, settingsAt(dir))[0]?.region["createdParents"], ["permissions"]);
+  uninstall(dir, "claude", {}, statePath);
+  assert.ok(!existsSync(settingsAt(dir)), "no {\"permissions\": {}} left");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("elements: releasing one path, then the other, deletes the file", () => {
+  const { dir, statePath } = tmp();
+  install(elPayload(dir, ASK_DENY, ["permissions.ask", "permissions.deny"]), DATE, statePath);
+  install(elPayload(dir, { permissions: { deny: ["D"] } }, ["permissions.deny"]), DATE, statePath);
+  assert.deepEqual(readSettings(dir), { permissions: { deny: ["D"] } }, "ask released, deny stays");
+  assert.deepEqual(entriesAt(statePath, settingsAt(dir))[0]?.region["createdParents"], ["permissions"]);
+  install(emptyPayload(dir), DATE, statePath);
+  assert.ok(!existsSync(settingsAt(dir)), "the file is deleted");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("elements: a user's own permissions object is kept when conduct's lists go", () => {
+  const { dir, statePath } = tmp();
+  const seed = seedJson(settingsAt(dir), { permissions: {} });
+  install(elPayload(dir, ASK_DENY, ["permissions.ask", "permissions.deny"]), DATE, statePath);
+  assert.equal(entriesAt(statePath, settingsAt(dir))[0]?.region["createdParents"], undefined, "never set");
+  uninstall(dir, "claude", {}, statePath);
+  assert.equal(readFileSync(settingsAt(dir), "utf8"), seed, "the seed byte for byte");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------- Task 3 fix pass (controller rulings) ----------
+
+test("elements: a landed element-only write the user then edited elsewhere resumes as conduct's", () => {
+  const { dir, statePath } = tmp();
+  seedJson(settingsAt(dir), { permissions: { ask: ["Mine"] } });
+  const p = elPayload(dir, { permissions: { ask: WEB_RULES } }, ["permissions.ask"]);
+  assert.equal(crashed(() => install(p, DATE, statePath, AFTER)), true, "the crash hook threw");
+  const cfg = readSettings(dir);
+  cfg["model"] = "mine"; // an unrelated key the user adds before the re-run
+  writeFileSync(settingsAt(dir), JSON.stringify(cfg, null, 2) + "\n", "utf8");
+  install(p, DATE, statePath);
+  assert.deepEqual(elementsOf(statePath, dir)[0]?.values, WEB_RULES, JSON.stringify(elementsOf(statePath, dir)));
+  const u = uninstall(dir, "claude", {}, statePath);
+  assert.deepEqual(u.conflicts, [], JSON.stringify(u.notes));
+  assert.deepEqual(readSettings(dir), { permissions: { ask: ["Mine"] }, model: "mine" });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("elements: a deleted array comes back owned; a rule deleted from it stays out", () => {
+  const { dir, statePath } = tmp();
+  const p = elPayload(dir, { permissions: { ask: ["A", "B"] } }, ["permissions.ask"]);
+  install(p, DATE, statePath);
+  writeFileSync(settingsAt(dir), JSON.stringify({ permissions: {} }, null, 2) + "\n", "utf8");
+  install(p, DATE, statePath);
+  assert.deepEqual(readSettings(dir).permissions?.["ask"], ["A", "B"], "A and B are back");
+  assert.deepEqual(elementsOf(statePath, dir)[0]?.values, ["A", "B"], "and owned");
+  writeFileSync(settingsAt(dir), JSON.stringify({ permissions: { ask: ["A"] } }, null, 2) + "\n", "utf8");
+  install(p, DATE, statePath);
+  assert.deepEqual(readSettings(dir).permissions?.["ask"], ["A"], "B stays out");
+  assert.deepEqual(elementsOf(statePath, dir)[0]?.declined, ["B"], "declined");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("elements: a release that removes no rule writes no note", () => {
+  const { dir, statePath } = tmp();
+  seedJson(settingsAt(dir), { permissions: { deny: ["Mine"] } });
+  install(elPayload(dir, { permissions: { ask: ["A"], deny: ["D"] } }, ["permissions.ask", "permissions.deny"]), DATE, statePath);
+  writeFileSync(settingsAt(dir), JSON.stringify({ permissions: { deny: ["Mine"], ask: ["A"] } }, null, 2) + "\n", "utf8");
+  install(elPayload(dir, { permissions: { ask: ["A"], deny: ["D"] } }, ["permissions.ask", "permissions.deny"]), DATE, statePath);
+  const up = install(elPayload(dir, { permissions: { ask: ["A"] } }, ["permissions.ask"]), DATE, statePath);
+  assert.ok(!up.notes.some((n) => /removed conduct's 0 rule\(s\)/.test(n)), JSON.stringify(up.notes));
+  assert.ok(outcomes(up).some((o) => o.path === "permissions.deny"), "the release still has an outcome");
+  rmSync(dir, { recursive: true, force: true });
+});
