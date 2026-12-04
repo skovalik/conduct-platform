@@ -1842,7 +1842,14 @@ test("a personal install after an enterprise one in the same folder leaves the e
     const r = runSetup(ent(dest, "codex", "personal"));
     const e = r.op?.record?.artifacts.find((a) => a.path === agents) as unknown as Record<string, unknown> | undefined;
     assert.equal(e?.["origin"], "found", JSON.stringify(e));
-    assert.equal(readFileSync(agents, "utf8"), before, "AGENTS.md byte-identical, whether or not codex's gate passes");
+    // Task 8 (8.10, fact 34): the personal gate reads only the found block,
+    // which holds no enterprise section, so it passes and keeps the record.
+    assert.ok(r.verify?.allPass, "codex's gate passes: " + JSON.stringify(r.verify?.checks));
+    assert.ok(
+      readState(join(dest, "_state.json")).state.installs.some((i) => i.harness === "codex"),
+      "codex's record is kept",
+    );
+    assert.equal(readFileSync(agents, "utf8"), before, "AGENTS.md byte-identical");
     rmSync(dest, { recursive: true, force: true });
   }
   // personal first
@@ -2033,4 +2040,193 @@ test("doctor flags a missing launcher for a wired hook", () => {
   assert.equal(exitCodeFor(doc), 1, "exit 1");
   rmSync(dest, { recursive: true, force: true });
   rmSync(stateDir, { recursive: true, force: true });
+});
+
+// --- ownership model Task 8: the gate and doctor check only conduct's own content (Decision 11) ---
+
+const USER_HOME_LINE = "My shell snippet: export PATH=${HOME}/bin:$PATH";
+
+test("a user's own ${HOME} in AGENTS.md neither fails the gate nor rolls back", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const agents = join(dest, "AGENTS.md");
+  writeFileSync(agents, "# Mine\n\n" + USER_HOME_LINE + "\n", "utf8");
+  const r = runSetup(sharedBase(dest, "codex"));
+  assert.ok(r.verify?.allPass, "gate passes: " + JSON.stringify(r.verify?.checks.filter((c) => !c.pass)));
+  assert.equal(readState(statePath).state.installs.length, 1, "one install recorded");
+  const text = readFileSync(agents, "utf8");
+  assert.ok(text.startsWith("# Mine\n\n" + USER_HOME_LINE + "\n"), "the user's line stays first");
+  assert.ok(text.indexOf(USER_HOME_LINE) < text.indexOf("Plan before code"), "above conduct's text");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("a user's own dead relative link in AGENTS.md neither fails the gate nor rolls back", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const agents = join(dest, "AGENTS.md");
+  const mine = "# Mine\n\nSee [the guide](docs/guide.md), which I have not written yet.\n";
+  writeFileSync(agents, mine, "utf8");
+  const r = runSetup(sharedBase(dest, "codex"));
+  assert.ok(r.verify?.allPass, "gate passes: " + JSON.stringify(r.verify?.checks.filter((c) => !c.pass)));
+  assert.equal(readState(statePath).state.installs.length, 1, "one install recorded");
+  assert.ok(readFileSync(agents, "utf8").startsWith(mine), "the user's text stays");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("a user's own ${HOME} in .claude/settings.json does not roll back a hook install", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const settings = join(dest, ".claude", "settings.json");
+  mkdirSync(dirname(settings), { recursive: true });
+  writeFileSync(
+    settings,
+    JSON.stringify({ statusLine: { type: "command", command: "${HOME}/bin/status" } }, null, 2) + "\n",
+    "utf8",
+  );
+  const r = runSetup(sharedBase(dest, "claude", { hook: true }));
+  assert.ok(r.verify?.allPass, "gate passes: " + JSON.stringify(r.verify?.checks.filter((c) => !c.pass)));
+  assert.ok(r.notes.some((n) => /^hook: native SessionStart wired/.test(n)), JSON.stringify(r.notes.filter((n) => /hook/.test(n))));
+  assert.equal(readState(statePath).state.installs.length, 1, "one install recorded");
+  const cfg = JSON.parse(readFileSync(settings, "utf8")) as { statusLine?: { command?: string } };
+  assert.equal(cfg.statusLine?.command, "${HOME}/bin/status", "the user's entry stays");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+// Codex into an empty folder, then the user writes a line holding ${HOME}
+// above conduct's text in AGENTS.md.
+function installThenUserLine(dest: string): string {
+  const agents = join(dest, "AGENTS.md");
+  const r = runSetup(sharedBase(dest, "codex"));
+  assert.ok(r.verify?.allPass, "install passes: " + JSON.stringify(r.verify?.checks.filter((c) => !c.pass)));
+  writeFileSync(agents, USER_HOME_LINE + "\n\n" + readFileSync(agents, "utf8"), "utf8");
+  return agents;
+}
+
+test("an update after the user adds ${HOME} to their own text keeps the install", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const agents = installThenUserLine(dest);
+  const recBefore = readState(statePath).state.installs.find((i) => i.harness === "codex");
+  const u = runVerb("update", sharedBase(dest, "codex"));
+  assert.ok(u.verify?.allPass, "gate passes: " + JSON.stringify(u.verify?.checks.filter((c) => !c.pass)));
+  assert.ok(!u.notes.some((n) => /rolled back/.test(n)), JSON.stringify(u.notes.filter((n) => /rolled back/.test(n))));
+  const rec = readState(statePath).state.installs.find((i) => i.harness === "codex");
+  assert.ok(rec, "the record stays");
+  assert.equal(rec.artifacts.length, recBefore?.artifacts.length, "every entry stays");
+  const entry = rec.artifacts.find((a) => a.path === agents);
+  assert.ok((entry?.region.recordedText ?? "").includes("Plan before code"), "conduct still owns its text");
+  assert.ok(readFileSync(agents, "utf8").startsWith(USER_HOME_LINE + "\n"), "the user's line stays");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("doctor passes over a user's own ${HOME}", () => {
+  const dest = destDir();
+  installThenUserLine(dest);
+  runVerb("update", sharedBase(dest, "codex"));
+  const doc = runVerb("doctor", sharedBase(dest, "codex")); // acceptedTools: [] (doctor starts nothing)
+  assert.ok(doc.verify?.allPass, "doctor passes: " + JSON.stringify(doc.verify?.checks.filter((c) => !c.pass)));
+  assert.equal(exitCodeFor(doc), 0);
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("enterprise: the gate still finds the boundary section in conduct's text", () => {
+  const dest = destDir();
+  const agents = join(dest, "AGENTS.md");
+  writeFileSync(agents, "# Mine\n\nMy own notes.\n", "utf8");
+  const r = runSetup(sharedBase(dest, "claude", { tokenMap: ENTERPRISE_TOKENS, profile: "enterprise" }));
+  const check = r.verify?.checks.find((c) => c.name === "enterprise-content-matches-profile");
+  assert.ok(check?.pass, "the section and the detail file are found in conduct's text: " + JSON.stringify(check));
+  assert.equal(check?.detail, "enterprise: section present, detail file present");
+  assert.ok(r.verify?.allPass, "gate green: " + JSON.stringify(r.verify?.checks.filter((c) => !c.pass)));
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("doctor reads a legacy config record's own keys from the file, and never the user's", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const base = sharedBase(dest, "codex");
+  const r = runSetup(base);
+  assert.ok(r.verify?.allPass, "install passes: " + JSON.stringify(r.verify?.checks.filter((c) => !c.pass)));
+  // A config entry from before recordedJson: conduct owns conduct.note, whose
+  // value on disk holds a leftover token; the user's own key holds ${HOME}.
+  const legacy = join(dest, "legacy.json");
+  writeFileSync(
+    legacy,
+    JSON.stringify({ conduct: { note: "Operator: {{USER_NAME}}" }, mine: "${HOME}/bin" }, null, 2) + "\n",
+    "utf8",
+  );
+  const { state } = readState(statePath);
+  const rec = state.installs.find((i) => i.harness === "codex")!;
+  rec.artifacts.push({
+    path: legacy,
+    format: "json",
+    sha256: "0".repeat(64),
+    region: { format: "json", keyPaths: ["conduct.note"], hash: "0".repeat(64) },
+    writtenAndVerified: true,
+    created: false,
+  });
+  writeState(state, statePath);
+  const doc = runVerb("doctor", base); // acceptedTools: [] (doctor starts nothing)
+  const tokens = doc.verify?.checks.find((c) => c.name === "no-leftover-tokens");
+  assert.equal(tokens?.pass, false, "the leftover token at conduct's key fails: " + JSON.stringify(tokens));
+  assert.ok(/legacy\.json \{\{USER_NAME\}\}/.test(tokens?.detail ?? ""), tokens?.detail);
+  const markers = doc.verify?.checks.find((c) => c.name === "no-residual-markers");
+  assert.equal(markers?.pass, true, "the user's own ${HOME} is not read: " + JSON.stringify(markers));
+  assert.equal(exitCodeFor(doc), 1);
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("enterprise: a found install waiting for the owner (rule (b)) passes its update's gate", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const agents = join(dest, "AGENTS.md");
+  const ent = (harness: string, tokenMap = ENTERPRISE_TOKENS) =>
+    sharedBase(dest, harness, { tokenMap, profile: "enterprise" });
+  const c = runSetup(ent("claude"));
+  assert.ok(c.verify?.allPass, "claude: " + JSON.stringify(c.verify?.checks.filter((x) => !x.pass)));
+  const x = runSetup(ent("codex"));
+  assert.ok(x.verify?.allPass, "codex: " + JSON.stringify(x.verify?.checks.filter((y) => !y.pass)));
+  assert.equal(entryOf(statePath, "codex", agents)["origin"], "found");
+  const before = readFileSync(agents, "utf8");
+  // A changed token stands in for a newer release: codex's block changes,
+  // claude (the owner) stays behind, so codex waits and writes nothing there.
+  const u = runVerb("update", ent("codex", { ...ENTERPRISE_TOKENS, ORG_NAME: "ExampleOrg2" }));
+  assert.ok(u.verify?.allPass, "the waiting update passes: " + JSON.stringify(u.verify?.checks.filter((y) => !y.pass)));
+  assert.ok(!u.notes.some((n) => /rolled back/.test(n)), JSON.stringify(u.notes.filter((n) => /rolled back/.test(n))));
+  assert.ok(entryOf(statePath, "codex", agents).region["waitingOn"], "codex waits under rule (b)");
+  assert.deepEqual(
+    readState(statePath).state.installs.map((i) => i.harness).sort(),
+    ["claude", "codex"],
+    "both installs remain",
+  );
+  assert.equal(readFileSync(agents, "utf8"), before, "AGENTS.md unchanged");
+  rmSync(dest, { recursive: true, force: true });
+});
+
+test("a personal install waiting under rule (b) for an enterprise owner passes its gate and doctor", () => {
+  const dest = destDir();
+  const statePath = join(dest, "_state.json");
+  const agents = join(dest, "AGENTS.md");
+  const ent = runSetup(sharedBase(dest, "antigravity", { tokenMap: ENTERPRISE_TOKENS, profile: "enterprise" }));
+  assert.ok(ent.verify?.allPass, "antigravity: " + JSON.stringify(ent.verify?.checks.filter((x) => !x.pass)));
+  const personal = (tokenMap: Record<string, string>) => sharedBase(dest, "codex", { tokenMap, profile: "personal" });
+  const x = runSetup(personal(ENTERPRISE_TOKENS));
+  assert.ok(x.verify?.allPass, "codex: " + JSON.stringify(x.verify?.checks.filter((y) => !y.pass)));
+  assert.equal(entryOf(statePath, "codex", agents)["origin"], "found");
+  const before = readFileSync(agents, "utf8");
+  // A changed token stands in for a newer release: codex's block changes,
+  // the enterprise owner stays behind, so codex waits and writes nothing there.
+  const u = runVerb("update", personal({ ...ENTERPRISE_TOKENS, USER_NAME: "Example2" }));
+  assert.ok(u.verify?.allPass, "the waiting update passes: " + JSON.stringify(u.verify?.checks.filter((y) => !y.pass)));
+  assert.ok(!u.notes.some((n) => /rolled back/.test(n)), JSON.stringify(u.notes.filter((n) => /rolled back/.test(n))));
+  assert.ok(entryOf(statePath, "codex", agents).region["waitingOn"], "codex waits under rule (b)");
+  assert.deepEqual(
+    readState(statePath).state.installs.map((i) => i.harness).sort(),
+    ["antigravity", "codex"],
+    "both installs remain",
+  );
+  assert.equal(readFileSync(agents, "utf8"), before, "AGENTS.md unchanged");
+  const doc = runVerb("doctor", personal({ ...ENTERPRISE_TOKENS, USER_NAME: "Example2" })); // acceptedTools: []
+  assert.ok(doc.verify?.allPass, "doctor passes: " + JSON.stringify(doc.verify?.checks.filter((y) => !y.pass)));
+  rmSync(dest, { recursive: true, force: true });
 });

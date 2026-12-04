@@ -70,11 +70,24 @@ function existsFile(p: string): boolean {
   }
 }
 
+// One piece of content the checks read: `text` is what conduct wrote into the
+// file at `path` (its region text, or its own config keys and values), never
+// the user's text around it. Links in it resolve from the folder of `path`.
+export interface GateTarget {
+  path: string;
+  text: string;
+}
+
 export function verifyInstall(
   root: string,
   opts: {
     seededTokens?: string[];
     files?: string[];
+    // With targets, the content checks (tokens, markers, links, secrets, the
+    // enterprise section) read each target's text, never the file. A target
+    // whose path no longer exists is skipped. `files` still feeds the
+    // handshake's server discovery.
+    targets?: GateTarget[];
     mcpHandshake?: boolean;
     // The install profile: enterprise asserts the boundary content is present;
     // personal asserts it is absent. Omitted (unit tests, legacy callers) skips
@@ -98,16 +111,19 @@ export function verifyInstall(
   // With an explicit file list (the install record's artifacts) scan ONLY those,
   // so the gate never reads or false-fails on the user's unrelated files. Without
   // it, walk(root) keeps the simple whole-tree mode (used by the unit tests).
-  const files = opts.files
-    ? opts.files.filter((f) => TEXT_EXT.some((x) => f.toLowerCase().endsWith(x)) && existsFile(f))
-    : walk(root, []);
+  const isText = (f: string): boolean => TEXT_EXT.some((x) => f.toLowerCase().endsWith(x));
+  const files = opts.files ? opts.files.filter((f) => isText(f) && existsFile(f)) : walk(root, []);
+  // What the content checks read: the targets' text (conduct's own content in
+  // each file, as the install record holds it), or each file whole.
+  const contents: GateTarget[] = opts.targets
+    ? opts.targets.filter((t) => isText(t.path) && existsFile(t.path))
+    : files.map((f) => ({ path: f, text: readFileSync(f, "utf8") }));
   const seeded = new Set(opts.seededTokens ?? ["CONTINUE_HERE"]);
   const checks: Check[] = [];
 
   // 1. No leftover tokens (an unfilled {{TOKEN}} means a partial install).
   const tokenHits: string[] = [];
-  for (const f of files) {
-    const t = readFileSync(f, "utf8");
+  for (const { path: f, text: t } of contents) {
     for (const name of TOKEN_NAMES) {
       if (seeded.has(name)) continue;
       if (t.includes("{{" + name + "}}")) tokenHits.push(`${relative(root, f)} {{${name}}}`);
@@ -121,8 +137,7 @@ export function verifyInstall(
 
   // 2. No residual markers or plugin-path literals.
   const markerHits: string[] = [];
-  for (const f of files) {
-    const t = readFileSync(f, "utf8");
+  for (const { path: f, text: t } of contents) {
     if (MARKER_RES.some((re) => re.test(t))) markerHits.push(relative(root, f));
   }
   checks.push({
@@ -133,8 +148,7 @@ export function verifyInstall(
 
   // 3. Relative markdown links resolve (the memory index points to real files).
   const broken: string[] = [];
-  for (const f of files.filter((x) => x.toLowerCase().endsWith(".md"))) {
-    const t = readFileSync(f, "utf8");
+  for (const { path: f, text: t } of contents.filter((x) => x.path.toLowerCase().endsWith(".md"))) {
     const linkRe = /\]\(([^)]+\.md)\)/g;
     let m: RegExpExecArray | null;
     while ((m = linkRe.exec(t)) !== null) {
@@ -155,8 +169,7 @@ export function verifyInstall(
 
   // 4. No secret-shaped values.
   const secretHits: string[] = [];
-  for (const f of files) {
-    const t = readFileSync(f, "utf8");
+  for (const { path: f, text: t } of contents) {
     if (SECRET_RES.some((re) => re.test(t))) secretHits.push(relative(root, f));
   }
   checks.push({
@@ -166,6 +179,8 @@ export function verifyInstall(
   });
 
   // 4c. Blocked servers are absent from the destination's live MCP configs.
+  // This reads each probe config whole, never a target: a blocked server in
+  // the destination config fails compliance whoever wrote it.
   if (opts.profile === "enterprise" && (opts.blockedServers?.length ?? 0) > 0) {
     const hits: string[] = [];
     const unverifiable: string[] = [];
@@ -212,10 +227,11 @@ export function verifyInstall(
   // personal install carrying enterprise content (or the inverse) is a staging
   // bug this catches at the gate, not at the user's first session.
   if (opts.profile) {
-    const mdFiles = files.filter((f) => f.toLowerCase().endsWith(".md"));
-    const sectionPresent = mdFiles.some((f) =>
-      readFileSync(f, "utf8").includes("## Enterprise Conduct:"),
+    const sectionPresent = contents.some(
+      (c) => c.path.toLowerCase().endsWith(".md") && c.text.includes("## Enterprise Conduct:"),
     );
+    // The detail file is judged by its path among the gate's files (a path is
+    // never the user's text); the section is read from the content checked.
     const detailPresent = files.some((f) =>
       f.replace(/\\/g, "/").endsWith("/enterprise_data-boundary.md"),
     );
@@ -235,6 +251,9 @@ export function verifyInstall(
   // ever spawned it. Only a definitive non-handshake (the process exits without
   // an initialize response) fails: a tool not yet on PATH and an indeterminate
   // timeout are honest notes, never a rollback.
+  // Server discovery reads the files whole, never a target: it starts only the
+  // accepted set (handshakeOnly), so a user's own server is never started and
+  // cannot fail it.
   if (opts.mcpHandshake) {
     const wired = wiredServersIn(
       files.filter((f) => f.toLowerCase().endsWith(".json") || f.toLowerCase().endsWith(".toml")),

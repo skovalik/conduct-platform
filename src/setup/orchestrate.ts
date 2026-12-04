@@ -48,6 +48,7 @@ import {
   install as lifecycleInstall,
   uninstall as lifecycleUninstall,
   reliedOnCheck,
+  ownersAt,
   type Payload,
   type PayloadArtifact,
   type OpResult,
@@ -57,12 +58,12 @@ import { readState, findInstall, corruptStateMessage, stateDir } from "../lifecy
 import { resolvePendingInState, keptNote, UNINSTALL_INTERRUPTED } from "../lifecycle/pending.ts";
 import { valueAtPath } from "../lifecycle/merge/deep-merge.ts";
 import { parse as parseToml } from "smol-toml";
-import { verifyInstall, type VerifyResult } from "../verify/gate.ts";
+import { verifyInstall, type VerifyResult, type GateTarget } from "../verify/gate.ts";
 import { discoverabilitySheet } from "../onboarding/discoverability.ts";
 import { renderGuidedRun } from "../onboarding/guided-run.ts";
 import { renderOffer } from "../onboarding/rule-split.ts";
 import { MANIFEST, type DepTier } from "../manifest/manifest.ts";
-import type { Scope, InstallProfile, Artifact } from "../lifecycle/types.ts";
+import type { Scope, InstallProfile, Artifact, InstallRecord, InstallState } from "../lifecycle/types.ts";
 import { hashCanonical } from "../lifecycle/hash.ts";
 
 export type SetupVerb = "install" | "update" | "uninstall" | "resume" | "rollback" | "rules" | "doctor";
@@ -757,9 +758,12 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
     // untouched content, and a marker- or secret-shaped string in a file this
     // run deliberately did not write must not flip a conflict-skip into a
     // gate-fail rollback. They surface through op.conflicts instead.
+    // The content checks read only what conduct wrote (gateTargets); the
+    // files feed the two whole-file checks (blocked servers, server discovery).
     const installedPaths = gatedPaths(op.record?.artifacts ?? []);
     const verify = verifyInstall(dest, {
       files: installedPaths,
+      targets: op.record ? gateTargets(op.record, readState(input.statePath).state) : [],
       mcpHandshake: input.verifyMcp !== false,
       profile,
       blockedServers: eff.blocked,
@@ -837,6 +841,108 @@ function gatedPaths(artifacts: Artifact[]): string[] {
       }
     })
     .map((a) => a.path);
+}
+
+// What the gate and doctor check in each file gatedPaths keeps: the text
+// conduct wrote, never the user's text around it, so a `${...}` or a dead link
+// of the user's in a file conduct merges into can never fail the gate, roll
+// the install back, or fail doctor.
+//   - markdown: the recorded region text (written, adopted, or taken over),
+//     or, for a found entry, the found text while the file holds it. A found
+//     entry waiting under rule (b) has its new block not on disk yet: it
+//     gives the current region text of an owner of the same profile while the
+//     file holds it (conduct's own text, which the install relies on
+//     meanwhile), else no target.
+//   - config: conduct's owned and found keys with their recorded values (on a
+//     record from before recordedJson, their values in the file), and the
+//     array elements it owns, as JSON.
+// A kept or unconfirmed entry, or one that holds nothing of conduct's, gives
+// no target. Two checks read whole files on purpose: the enterprise
+// blocked-server probe reads each destination MCP config (`probeConfigs`)
+// whole, since a blocked server there fails compliance whoever wrote it, and
+// the handshake's server discovery reads the gated `files` whole, since it
+// starts only the accepted set, so a user's own server never fails it. The
+// enterprise detail file is judged by its path among the gated `files`.
+// `state` is the install state holding `rec`, to find a rule (b) owner.
+export function gateTargets(rec: InstallRecord, state: InstallState): GateTarget[] {
+  const keep = new Set(gatedPaths(rec.artifacts));
+  const out: GateTarget[] = [];
+  for (const a of rec.artifacts) {
+    if (!keep.has(a.path) || a.kept || a.unconfirmed) continue;
+    if (a.format === "markdown") {
+      const owned = a.region.recordedText ?? "";
+      if (owned !== "") {
+        out.push({ path: a.path, text: owned });
+        continue;
+      }
+      const found = a.origin === "found" ? a.region.foundText ?? "" : "";
+      if (found === "") continue;
+      const onDisk = readTextOr(a.path);
+      if (onDisk.includes(found)) {
+        out.push({ path: a.path, text: found });
+      } else if (a.region.waitingOn) {
+        // Only an owner of the same profile: an enterprise owner's text holds
+        // the enterprise section, which a personal install must not carry.
+        const profile = rec.profile ?? "personal";
+        const owner = ownersAt(state, rec.root, rec.harness, a.path)
+          .filter((o) => (findInstall(state, rec.root, o.harness)?.profile ?? "personal") === profile)
+          .map((o) => o.artifact.region.recordedText ?? "")
+          .find((t) => t !== "" && onDisk.includes(t));
+        if (owner !== undefined) out.push({ path: a.path, text: owner });
+      }
+      continue;
+    }
+    // A record from before recordedJson holds no values: its own key paths
+    // are read from the file instead (only those paths, never the user's keys).
+    // An unparseable file gives no values.
+    const recorded = (a.region.recordedJson ?? onDiskConfig(a)) as Record<string, unknown>;
+    const ours: Record<string, unknown> = {};
+    let any = false;
+    for (const k of [...(a.region.keyPaths ?? []), ...(a.region.foundKeyPaths ?? [])]) {
+      const v = valueAtPath(recorded, k);
+      if (v === undefined) continue;
+      setAtPath(ours, k, v);
+      any = true;
+    }
+    for (const e of a.region.elements ?? []) {
+      if (e.values.length === 0) continue;
+      setAtPath(ours, e.path, e.values);
+      any = true;
+    }
+    if (any) out.push({ path: a.path, text: JSON.stringify(ours) });
+  }
+  return out;
+}
+
+function onDiskConfig(a: Artifact): Record<string, unknown> {
+  try {
+    const raw = readFileSync(a.path, "utf8");
+    const parsed: unknown = a.format === "toml" ? parseToml(raw) : JSON.parse(raw);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function readTextOr(path: string): string {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+function setAtPath(obj: Record<string, unknown>, path: string, value: unknown): void {
+  const parts = path.split(".");
+  let cur = obj;
+  for (const part of parts.slice(0, -1)) {
+    const next = cur[part];
+    if (next === null || typeof next !== "object" || Array.isArray(next)) cur[part] = {};
+    cur = cur[part] as Record<string, unknown>;
+  }
+  cur[parts[parts.length - 1]!] = value;
 }
 
 // The hook launcher: one copy per root in <root>/.conduct-platform/hooks,
@@ -976,6 +1082,7 @@ export function runDoctor(input: SetupInput): SetupReport {
   }
   const verify = verifyInstall(input.root, {
     files,
+    targets: gateTargets(rec, state),
     mcpHandshake: true,
     profile: docProfile,
     blockedServers: docBlocked,
