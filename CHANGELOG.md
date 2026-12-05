@@ -23,6 +23,7 @@ All notable changes to conduct-platform. The release helper (`scripts/release.mj
 - Two harnesses installed in one folder no longer wipe each other's shared files (`AGENTS.md`, the memory files): the last one uninstalled removes them, and doctor flags shared content that has gone. The one exception is an unedited memory index, which holds only seed text: it goes when the install that wrote it is uninstalled, and doctor does not flag it. A new input field, `adopt`, takes back content conduct wrote after its install state was lost.
 - A rolled-back install no longer leaves the hook launcher behind, and uninstalling one harness keeps the launcher while another install in the folder still uses it. On the enterprise profile, an update removes only server entries conduct wrote; one you had before the install stays, with a note.
 - The install check now reads only what conduct wrote. Your own text in a file conduct merges into, such as a `${HOME}` in a shell snippet or a link to a file you have not written yet, no longer fails the check, rolls back the install, or fails doctor.
+- On Claude Code, every setup step that writes `.claude/settings.json` (the enterprise settings, the startup hook) now goes through one composer: lists join entry by entry, so the enterprise profile's `WebFetch` and `WebSearch` ask rules are kept beside any ask rules already staged for that file instead of being replaced by them.
 
 ## 0.1.0
 

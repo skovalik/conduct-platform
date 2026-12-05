@@ -65,6 +65,7 @@ import { renderOffer } from "../onboarding/rule-split.ts";
 import { MANIFEST, type DepTier } from "../manifest/manifest.ts";
 import type { Scope, InstallProfile, Artifact, InstallRecord, InstallState } from "../lifecycle/types.ts";
 import { hashCanonical } from "../lifecycle/hash.ts";
+import { stageSettings } from "./stage-settings.ts";
 
 export type SetupVerb = "install" | "update" | "uninstall" | "resume" | "rollback" | "rules" | "doctor";
 
@@ -518,32 +519,23 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
     // spreads into this same staged file, so both compose.
     if (profile === "enterprise" && input.harness === "claude") {
       const fragPath = join(staging, ".claude", "settings.json");
-      mkdirSync(dirname(fragPath), { recursive: true });
-      let existingFrag: Record<string, unknown> = {};
-      if (existsSync(fragPath)) {
-        try {
-          existingFrag = JSON.parse(readFileSync(fragPath, "utf8")) as Record<string, unknown>;
-        } catch {
-          existingFrag = {};
-        }
-      }
-      const fragment = {
-        ...existingFrag,
-        env: {
-          DISABLE_TELEMETRY: "1",
-          DISABLE_ERROR_REPORTING: "1",
-          CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
-          DISABLE_FEEDBACK_COMMAND: "1",
-          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-          ...(existingFrag["env"] as Record<string, unknown> | undefined),
+      // Staged env keys win over these defaults; the pinned MCP set replaces
+      // whole (an exact set); the ask rules join any staged ones.
+      stageSettings(
+        fragPath,
+        {
+          env: {
+            DISABLE_TELEMETRY: "1",
+            DISABLE_ERROR_REPORTING: "1",
+            CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+            DISABLE_FEEDBACK_COMMAND: "1",
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+          },
+          enabledMcpjsonServers: Object.keys(eff.servers),
+          permissions: { ask: ["WebFetch", "WebSearch"] },
         },
-        enabledMcpjsonServers: Object.keys(eff.servers),
-        permissions: {
-          ask: ["WebFetch", "WebSearch"],
-          ...(existingFrag["permissions"] as Record<string, unknown> | undefined),
-        },
-      };
-      writeFileSync(fragPath, JSON.stringify(fragment, null, 2) + "\n", "utf8");
+        { replace: ["enabledMcpjsonServers"] },
+      );
       if (!emit.files.includes(fragPath)) emit.files.push(fragPath);
       notes.push(
         "enterprise: settings fragment staged (.claude/settings.json): feedback and telemetry flows off, MCP set pinned to the gated set, web tools ask-first.",
@@ -588,16 +580,9 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
           const launcherCmd = `"${join(launcherDir, "run-hook.cmd")}" session-start`;
           const cfg = emitHook(input.harness, launcherCmd).config as Record<string, unknown>;
           const stagedCfg = join(staging, klass.configPath);
-          mkdirSync(dirname(stagedCfg), { recursive: true });
-          let existingCfg: Record<string, unknown> = {};
-          if (existsSync(stagedCfg)) {
-            try {
-              existingCfg = JSON.parse(readFileSync(stagedCfg, "utf8")) as Record<string, unknown>;
-            } catch {
-              existingCfg = {};
-            }
-          }
-          writeFileSync(stagedCfg, JSON.stringify({ ...existingCfg, ...cfg }, null, 2) + "\n", "utf8");
+          // Every top-level key of the hook config replaces whole, as its
+          // spread over the staged file always did.
+          stageSettings(stagedCfg, cfg, { replace: Object.keys(cfg) });
           if (!emit.files.includes(stagedCfg)) emit.files.push(stagedCfg);
           // The wired/not-wired note is decided AFTER the merge (step 7): at
           // this point nothing has merged, and a user's own SessionStart entry

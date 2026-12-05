@@ -2305,3 +2305,25 @@ test("uninstalling one hook harness keeps the launcher an install whose root has
   rmSync(dest, { recursive: true, force: true });
   rmSync(stateDir, { recursive: true, force: true });
 });
+
+// --- item 3: opt-in safety settings (Claude Code) ---
+
+test("enterprise plus hook: one settings file with env, enabledMcpjsonServers, permissions.ask [WebFetch, WebSearch] and hooks", () => {
+  const dest = destDir();
+  const stateDir = mkdtempSync(join(tmpdir(), "cp-state-"));
+  const r = runSetup({
+    root: dest, scope: "project", harness: "claude", tokenMap: ENTERPRISE_TOKENS,
+    tiers: ["core"], acceptedTools: [], committedAt: "2026-06-16",
+    packageRoot: REPO, statePath: join(stateDir, "_state.json"), emitRunner: FAIL_RUNNER, verifyMcp: false,
+    profile: "enterprise", hook: true,
+  });
+  assert.ok(r.verify?.allPass, "green: " + JSON.stringify(r.verify?.checks.filter((c) => !c.pass)));
+  const cfg = JSON.parse(readFileSync(join(dest, ".claude", "settings.json"), "utf8"));
+  assert.deepEqual(Object.keys(cfg).sort(), ["enabledMcpjsonServers", "env", "hooks", "permissions"]);
+  assert.deepEqual(cfg.permissions, { ask: ["WebFetch", "WebSearch"] });
+  assert.deepEqual(cfg.enabledMcpjsonServers, []);
+  assert.equal(cfg.env.DISABLE_TELEMETRY, "1");
+  assert.ok(r.notes.some((n) => n.startsWith("hook: native SessionStart wired (claude)")), "hook wired: " + JSON.stringify(r.notes));
+  rmSync(dest, { recursive: true, force: true });
+  rmSync(stateDir, { recursive: true, force: true });
+});
