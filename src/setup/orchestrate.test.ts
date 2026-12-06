@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname, sep } from "node:path";
+import { join, dirname, sep, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runSetup, runVerb } from "./orchestrate.ts";
 import { readState, writeState } from "../lifecycle/install-state.ts";
@@ -2828,4 +2828,82 @@ test("safety guard: uninstall right after an attribution edit leaves the setting
   assert.equal(exitCodeFor(un2), 0, JSON.stringify(un2.notes));
   assert.deepEqual(readJson(s.settings), { attribution: { commit: "Assisted-by: an AI" } });
   s.done();
+});
+
+// --- M6: a root spelled differently from the recorded one ---
+
+// Run install at the recorded spelling, then update and uninstall at `other`
+// (a spelling sameRoot matches), and check that every path still meets its
+// record entry.
+function respelledRootRun(other: (dest: string) => string, uninstallAt: "recorded" | "other"): void {
+  const s = safetyScratch();
+  const at = (root: string, extra: Record<string, unknown> = {}) => s.base({ root, hook: true, ...extra });
+  const i = runSetup(at(s.dest, { safety: SAFETY_ALL }));
+  green(i, "install");
+  const recBefore = readState(s.statePath).state.installs.find((r) => r.harness === "claude")!;
+  const pathsBefore = recBefore.artifacts.map((a) => a.path).sort();
+  const agentsLine = readFileSync(join(s.dest, "AGENTS.md"), "utf8").split(/\r?\n/).find((l) => l.startsWith("# "))!;
+  const alt = other(s.dest);
+  assert.notEqual(alt, s.dest, "the other spelling differs");
+
+  const u = runVerb("update", at(alt));
+  green(u, "update");
+  const st = readState(s.statePath).state;
+  assert.equal(st.installs.length, 1, "one install record");
+  const rec = st.installs[0]!;
+  // (a) each artifact once, as conduct's own, and the rules once in AGENTS.md
+  assert.deepEqual(rec.artifacts.map((a) => a.path).sort(), pathsBefore, "the same entries, no duplicates");
+  assert.deepEqual(rec.artifacts.filter((a) => a.origin === "found").map((a) => a.path), [], "nothing read as found");
+  assert.ok(!u.notes.some((n) => /stay yours|already yours/.test(n)), JSON.stringify(u.notes.filter((n) => /yours/.test(n))));
+  const agents = readFileSync(join(s.dest, "AGENTS.md"), "utf8");
+  assert.equal(agents.split(/\r?\n/).filter((l) => l === agentsLine).length, 1, "the rules once in AGENTS.md");
+  // (b) the settings file and conduct's permission rules stay, owned
+  assert.ok(existsSync(s.settings), "the settings file stays");
+  const cfg = readJson(s.settings);
+  for (const r of GIT_RULES_T) assert.ok(cfg.permissions.ask.includes(r), r);
+  const entry = rec.artifacts.find((a) => a.path === s.settings)!;
+  assert.deepEqual(entry.region.elements?.find((e) => e.path === "permissions.ask")?.values, [...FALLBACK_RULE_ASKS, ...GIT_RULES_T]);
+  assert.ok(u.notes.includes("safety: gitAsk: 16 of 16 rule(s) in place"), JSON.stringify(u.notes.filter((n) => n.startsWith("safety:"))));
+  // (c) conduct's config keys stay owned
+  const keys = entry.region.keyPaths ?? [];
+  for (const k of ["attribution.commit", "attribution.pr", "attribution.sessionUrl"]) assert.ok(keys.includes(k), k);
+  assert.ok(keys.some((k) => k.startsWith("hooks")), "the hook key stays owned: " + JSON.stringify(keys));
+
+  // (d) uninstall under either spelling removes everything conduct owns
+  const un = runVerb("uninstall", at(uninstallAt === "recorded" ? s.dest : alt));
+  assert.equal(exitCodeFor(un), 0, JSON.stringify(un.notes));
+  assert.ok(!existsSync(s.settings), "no settings file left");
+  assert.ok(!existsSync(join(s.dest, "AGENTS.md")), "no AGENTS.md left");
+  assert.deepEqual(readState(s.statePath).state.installs, [], "no record left");
+  s.done();
+}
+
+const flipDriveCase = (p: string): string =>
+  p[0] === p[0]!.toUpperCase() ? p[0]!.toLowerCase() + p.slice(1) : p[0]!.toUpperCase() + p.slice(1);
+
+test(
+  "M6: an update with the drive letter in the other case keeps every entry conduct's, once (uninstall at the other spelling)",
+  { skip: process.platform !== "win32" && "drive letters and case-insensitive roots exist only on win32 (sameRoot lowercases only there)" },
+  () => respelledRootRun(flipDriveCase, "other"),
+);
+
+test(
+  "M6: an update with the drive letter in the other case keeps every entry conduct's, once (uninstall at the recorded spelling)",
+  { skip: process.platform !== "win32" && "drive letters and case-insensitive roots exist only on win32 (sameRoot lowercases only there)" },
+  () => respelledRootRun(flipDriveCase, "recorded"),
+);
+
+test("M6: an update with a relative root keeps every entry conduct's, once", () => {
+  // Run from the root's parent folder, so the relative root is its bare name
+  // on any drive layout (a checkout on one drive and the temp folder on
+  // another has no relative path between them).
+  const cwd = process.cwd();
+  try {
+    respelledRootRun((dest) => {
+      process.chdir(dirname(dest));
+      return basename(dest);
+    }, "other");
+  } finally {
+    process.chdir(cwd);
+  }
 });

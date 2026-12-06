@@ -347,7 +347,23 @@ function userAttribution(path: string): { value: unknown } | undefined {
   return undefined;
 }
 
+// A root spelled differently from the recorded one names the same folder
+// (sameRoot: another letter case on win32, a relative path, a trailing
+// separator), but every path conduct builds starts from the root, and the
+// lifecycle meets its record entries by exact path. So a run adopts the
+// recorded spelling before it builds any path. This harness's record wins;
+// with none, the first record at that root, so installs that share a folder
+// converge on one spelling. A corrupt state is left to the refusal.
+function withRecordedRoot(input: SetupInput): SetupInput {
+  const { state, corrupt } = readState(input.statePath);
+  if (corrupt) return input;
+  const rec =
+    findInstall(state, input.root, input.harness) ?? state.installs.find((i) => sameRoot(i.root, input.root));
+  return rec && rec.root !== input.root ? { ...input, root: rec.root } : input;
+}
+
 export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): SetupReport {
+  input = withRecordedRoot(input);
   // Refuse a corrupt install state BEFORE staging: acting on the empty
   // fallback state would misread an update as a first install (and the gate,
   // run over a refusal's empty artifact list, would pass vacuously green).
@@ -1235,6 +1251,7 @@ function launcherPresentCheck(root: string, artifacts: Artifact[]): { name: stri
 // post-install repair loop the first user lacked: dead wiring shows up in one
 // command instead of a by-hand JSON-RPC session.
 export function runDoctor(input: SetupInput): SetupReport {
+  input = withRecordedRoot(input);
   const { state, corrupt } = readState(input.statePath);
   // Doctor is where every refusal note sends the user; it must lead with the
   // corruption rather than report "no install record" over the empty fallback
@@ -1318,6 +1335,8 @@ export function runDoctor(input: SetupInput): SetupReport {
 // rollback remove only our recorded content; rules re-asserts without file changes;
 // doctor re-checks an existing install without touching it.
 export function runVerb(verb: SetupVerb, input: SetupInput): SetupReport {
+  // The one entry every verb passes through (the CLI calls only this).
+  input = withRecordedRoot(input);
   switch (verb) {
     case "install":
     case "update":
