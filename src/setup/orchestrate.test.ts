@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname, sep, basename } from "node:path";
+import { join, dirname, sep, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runSetup, runVerb } from "./orchestrate.ts";
 import { readState, writeState } from "../lifecycle/install-state.ts";
@@ -2894,14 +2894,18 @@ test(
 );
 
 test("M6: an update with a relative root keeps every entry conduct's, once", () => {
-  // Run from the root's parent folder, so the relative root is its bare name
-  // on any drive layout (a checkout on one drive and the temp folder on
-  // another has no relative path between them).
+  // Run from the root's parent folder, so a relative path to the root exists
+  // on any drive layout (no relative path joins two drives). Take it from the
+  // working directory as the system reports it: on macOS that is the physical
+  // path (/private/var for a temp folder under /var), where the bare name
+  // would resolve to a spelling sameRoot does not match.
   const cwd = process.cwd();
   try {
     respelledRootRun((dest) => {
       process.chdir(dirname(dest));
-      return basename(dest);
+      const rel = relative(process.cwd(), dest);
+      assert.ok(!isAbsolute(rel), "a relative root: " + rel);
+      return rel;
     }, "other");
   } finally {
     process.chdir(cwd);
