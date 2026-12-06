@@ -4,15 +4,11 @@
 // Data and pure functions only; the orchestrator stages the fragment and the
 // lifecycle owns its array rules element by element (ownership model).
 
-import type { ElementOutcome, OwnedElements } from "../lifecycle/types.ts";
+import type { ElementOutcome, OwnedElements, SafetySelection } from "../lifecycle/types.ts";
 
-// Absent or false means not chosen. Each item is its own yes or no.
-export interface SafetySelection {
-  attribution?: "hide";
-  ruleFileAsk?: boolean;
-  gitAsk?: boolean;
-  envDeny?: boolean;
-}
+// Absent or false means not chosen. Each item is its own yes or no. Defined
+// beside the install record, which keeps the resolved choice.
+export type { SafetySelection };
 
 // Ask rules on destructive git, for sessions in auto mode or with a broad git
 // allow rule. The bare `-C` forms are listed because a trailing ` *` matches

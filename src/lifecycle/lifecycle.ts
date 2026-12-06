@@ -27,6 +27,7 @@ import type {
   InstallProfile,
   OwnedElements,
   ElementOutcome,
+  SafetySelection,
 } from "./types.ts";
 import { hashCanonical, sha256 } from "./hash.ts";
 import {
@@ -94,6 +95,9 @@ export interface Payload {
   // The accepted tool set the orchestrator resolved. Undefined keeps the prior
   // record's set (or none), so an unknown set never turns into "declined".
   acceptedTools?: string[];
+  // The safety settings the orchestrator resolved. Undefined keeps the prior
+  // record's choice (or none).
+  safety?: SafetySelection;
   // Keys to take out after every artifact is processed and before the commit
   // point (the enterprise removal for servers the org blocks now). Each key is
   // judged against the PRIOR record, whether or not its file is still in the
@@ -367,6 +371,8 @@ export function install(
   };
   const acceptedTools = payload.acceptedTools ?? prior?.acceptedTools;
   if (acceptedTools) rec.acceptedTools = [...acceptedTools];
+  const safety = payload.safety ?? prior?.safety;
+  if (safety) rec.safety = { ...safety };
 
   // keep: an unconfirmed entry whose path the user names becomes their own
   // copy of conduct's text. It owns nothing, and its conflict clears.

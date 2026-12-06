@@ -6,8 +6,12 @@
 // files it should (MCP configs only for accepted servers; Gemini's GEMINI.md
 // import stub), and memory/MEMORY.md is the state index (the seed token, no
 // rule links). The claude hook case also runs the installed startup hook on a
-// filled CONTINUE HERE and wants JSON that carries it. Exit 1 on any failure so
-// CI goes red.
+// filled CONTINUE HERE and wants JSON that carries it. The claude safety case
+// wants every safety rule in .claude/settings.json, the generator path's
+// Edit(/CLAUDE.md) included; the plain claude case prints the settings file
+// the generator writes on its own (or that there is none), so whether it
+// emits permissions lists is seen, not assumed. Exit 1 on any failure so CI
+// goes red.
 //
 // --no-mcp-handshake turns the gate's MCP handshake off (verifyMcp: false).
 // Local runs MUST pass it: a handshake starts the wired server, and context7
@@ -20,6 +24,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runSetup } from "../src/setup/orchestrate.ts";
+import { ENV_DENY_RULES, GIT_ASK_RULES, type SafetySelection } from "../src/setup/safety.ts";
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
 const AGENTS_MD_CAP = 24_000; // Antigravity truncates a rule file over 24,000 bytes
@@ -49,6 +54,7 @@ export interface CheckOpts {
   accepted?: string[];
   profile?: "enterprise";
   hook?: boolean;
+  safety?: SafetySelection;
 }
 
 function mcpServerNames(path: string): string[] {
@@ -103,7 +109,9 @@ function checkHookPrints(dest: string, index: string, label: string): string[] {
 // One harness, one temp destination. Returns failure lines; empty means pass.
 export function checkHarness(harness: string, opts: CheckOpts): string[] {
   const accepted = opts.accepted ?? [];
-  const label = `${harness} ${JSON.stringify(accepted)}${opts.profile ? " " + opts.profile : ""}${opts.hook ? " hook" : ""}`;
+  const label =
+    `${harness} ${JSON.stringify(accepted)}${opts.profile ? " " + opts.profile : ""}${opts.hook ? " hook" : ""}` +
+    (opts.safety ? " safety" : "");
   const fail: string[] = [];
   const dest = mkdtempSync(join(tmpdir(), "cp-ci-gen-"));
   try {
@@ -120,6 +128,7 @@ export function checkHarness(harness: string, opts: CheckOpts): string[] {
       verifyMcp: !opts.noHandshake,
       hook: opts.hook,
       profile: opts.profile,
+      safety: opts.safety,
     });
 
     if (report.errors.length > 0) fail.push(`${label}: refused: ${report.errors.join("; ")}`);
@@ -157,6 +166,27 @@ export function checkHarness(harness: string, opts: CheckOpts): string[] {
           if (!hs) fail.push(`${label}: no mcp-servers-handshake check ran`);
           else if (!hs.pass) fail.push(`${label}: handshake failed: ${hs.detail}`);
         }
+      }
+    }
+    const claudeSettings = join(dest, ".claude", "settings.json");
+    if (harness === "claude" && !opts.safety && !opts.hook && !opts.profile && accepted.length === 0) {
+      const text = existsSync(claudeSettings) ? readFileSync(claudeSettings, "utf8").trim() : "(none)";
+      console.log(`INFO: ${label}: the generator's .claude/settings.json: ${text}`);
+    }
+    if (harness === "claude" && opts.safety) {
+      const cfg = existsSync(claudeSettings)
+        ? (JSON.parse(readFileSync(claudeSettings, "utf8")) as {
+            permissions?: { ask?: string[]; deny?: string[] };
+            attribution?: unknown;
+          })
+        : {};
+      const ask = cfg.permissions?.ask ?? [];
+      const deny = cfg.permissions?.deny ?? [];
+      const want = ["Edit(/CLAUDE.md)", "Edit(/AGENTS.md)", "Edit(/.claude/settings.json)", ...GIT_ASK_RULES];
+      const missing = [...want.filter((r) => !ask.includes(r)), ...ENV_DENY_RULES.filter((r) => !deny.includes(r))];
+      if (missing.length > 0) fail.push(`${label}: .claude/settings.json lacks ${JSON.stringify(missing)}`);
+      if (JSON.stringify(cfg.attribution) !== JSON.stringify({ commit: "", pr: "", sessionUrl: false })) {
+        fail.push(`${label}: .claude/settings.json attribution is ${JSON.stringify(cfg.attribution)}`);
       }
     }
     if (harness === "codex" && accepted.length === 0 && existsSync(codexToml)) {
@@ -202,6 +232,7 @@ const cases: Array<[string, Omit<CheckOpts, "noHandshake">]> = [
   ["claude", { accepted: [] }],
   ["claude", { accepted: ["context7"] }],
   ["claude", { accepted: [], hook: true }],
+  ["claude", { accepted: [], safety: { attribution: "hide", ruleFileAsk: true, gitAsk: true, envDeny: true } }],
   ["codex", { accepted: [] }],
   ["gemini", { accepted: [] }],
   ["antigravity", { accepted: [] }],

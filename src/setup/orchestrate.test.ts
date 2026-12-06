@@ -16,6 +16,8 @@ import { statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { exitCodeFor } from "../cli-exit-code.ts";
 import { parse as parseToml } from "smol-toml";
+import { hashCanonical as hashCanonicalT } from "../lifecycle/hash.ts";
+import { GIT_ASK_RULES as GIT_RULES_T, safetyNoteLines } from "./safety.ts";
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const FAIL_RUNNER = "cp-no-such-runner-xyz"; // forces the owned fallback (deterministic, offline)
@@ -2326,4 +2328,415 @@ test("enterprise plus hook: one settings file with env, enabledMcpjsonServers, p
   assert.ok(r.notes.some((n) => n.startsWith("hook: native SessionStart wired (claude)")), "hook wired: " + JSON.stringify(r.notes));
   rmSync(dest, { recursive: true, force: true });
   rmSync(stateDir, { recursive: true, force: true });
+});
+
+const SAFETY_ALL = { attribution: "hide" as const, ruleFileAsk: true, gitAsk: true, envDeny: true };
+const FALLBACK_RULE_ASKS = ["Edit(/.claude/settings.json)", "Edit(/AGENTS.md)", "Edit(/memory/feedback_*.md)", "Edit(/memory/user_*.md)"];
+
+interface SafetyScratch {
+  dest: string;
+  statePath: string;
+  settings: string;
+  base: (extra?: Record<string, unknown>) => Parameters<typeof runSetup>[0];
+  done: () => void;
+}
+function safetyScratch(tokenMap: Record<string, string> = TOKENS): SafetyScratch {
+  const dest = destDir();
+  const stateDir = mkdtempSync(join(tmpdir(), "cp-state-"));
+  const statePath = join(stateDir, "_state.json");
+  return {
+    dest,
+    statePath,
+    settings: join(dest, ".claude", "settings.json"),
+    base: (extra = {}) =>
+      ({
+        root: dest, scope: "project", harness: "claude", tokenMap, tiers: ["core"], acceptedTools: [],
+        committedAt: "2026-06-16", packageRoot: REPO, statePath, emitRunner: FAIL_RUNNER, verifyMcp: false,
+        ...extra,
+      }) as Parameters<typeof runSetup>[0],
+    done: () => {
+      rmSync(dest, { recursive: true, force: true });
+      rmSync(stateDir, { recursive: true, force: true });
+    },
+  };
+}
+function readJson(path: string): Record<string, any> {
+  return JSON.parse(readFileSync(path, "utf8"));
+}
+function seedSettings(s: SafetyScratch, obj: unknown): void {
+  mkdirSync(dirname(s.settings), { recursive: true });
+  writeFileSync(s.settings, JSON.stringify(obj, null, 2) + "\n", "utf8");
+}
+function settingsEntry(s: SafetyScratch) {
+  return readState(s.statePath).state.installs.find((i) => i.root === s.dest)?.artifacts.find((a) => a.path === s.settings);
+}
+function green(r: ReturnType<typeof runSetup>, label = ""): void {
+  assert.deepEqual(r.errors, [], label + " errors");
+  assert.ok(r.verify?.allPass, label + " green: " + JSON.stringify(r.verify?.checks.filter((c) => !c.pass)));
+  assert.ok(!r.notes.some((n) => /rolled back/.test(n)), label + " no rollback: " + JSON.stringify(r.notes));
+}
+
+test("safety: absent leaves a personal install byte-identical", () => {
+  const s = safetyScratch();
+  const r = runSetup(s.base());
+  green(r);
+  assert.ok(!existsSync(join(s.dest, ".claude")), "no .claude folder");
+  assert.ok(!r.notes.some((n) => n.startsWith("safety:")), "no safety note");
+  assert.equal((recordOf(s.statePath, s.dest) as { safety?: unknown }).safety, undefined, "nothing recorded");
+  s.done();
+});
+
+test("safety: every item into an empty root writes the exact fragment", () => {
+  const s = safetyScratch();
+  const r = runSetup(s.base({ safety: SAFETY_ALL }));
+  green(r);
+  const cfg = readJson(s.settings);
+  const ask = [...FALLBACK_RULE_ASKS, ...GIT_RULES_T];
+  assert.deepEqual(cfg.permissions.ask, ask);
+  assert.deepEqual(cfg.permissions.deny, ["Read(**/.env)", "Read(**/.env.*)"]);
+  assert.deepEqual(cfg.attribution, { commit: "", pr: "", sessionUrl: false });
+  const entry = settingsEntry(s)!;
+  assert.deepEqual([...(entry.region.keyPaths ?? [])].sort(), ["attribution.commit", "attribution.pr", "attribution.sessionUrl"]);
+  assert.deepEqual(entry.region.elements, [
+    { path: "permissions.ask", values: ask, declined: [], createdArray: true },
+    { path: "permissions.deny", values: ["Read(**/.env)", "Read(**/.env.*)"], declined: [], createdArray: true },
+  ]);
+  assert.deepEqual(entry.region.createdParents, ["permissions"]);
+  assert.deepEqual((recordOf(s.statePath, s.dest) as { safety?: unknown }).safety, SAFETY_ALL);
+  const installed = ["AGENTS.md", "memory/feedback_x.md", "memory/user_x.md"];
+  const lines = safetyNoteLines(SAFETY_ALL, installed, (r.op?.elements ?? []).filter((o) => o.file === s.settings), entry.region.elements ?? []);
+  assert.equal(lines.length, 3);
+  for (const l of lines) assert.ok(r.notes.includes(l), "note present: " + l + " in " + JSON.stringify(r.notes));
+  s.done();
+});
+
+test("safety: memory/MEMORY.md and the scaffold state get no ask rule", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: { ruleFileAsk: true } })));
+  const ask: string[] = readJson(s.settings).permissions.ask;
+  assert.deepEqual(ask, FALLBACK_RULE_ASKS);
+  assert.ok(!ask.some((a) => /MEMORY|sessions|wiki/.test(a)), JSON.stringify(ask));
+  s.done();
+});
+
+test("safety: a user's attribution false or own text is kept, with the note, and no attribution key is added", () => {
+  for (const mine of [false, { commit: "mine", pr: "mine too" }]) {
+    const s = safetyScratch();
+    seedSettings(s, { attribution: mine });
+    const r = runSetup(s.base({ safety: { attribution: "hide" } }));
+    green(r, JSON.stringify(mine));
+    assert.deepEqual(readJson(s.settings), { attribution: mine });
+    assert.ok(r.notes.includes("safety: kept your attribution setting in .claude/settings.json; conduct wrote none"), JSON.stringify(r.notes));
+    assert.ok(!(settingsEntry(s)?.region.keyPaths ?? []).some((k) => k.startsWith("attribution")), "owns no attribution key");
+    s.done();
+  }
+});
+
+test("safety: a user's attribution { sessionUrl: false } is kept, and the note names commit and pr as getting default text", () => {
+  const s = safetyScratch();
+  seedSettings(s, { attribution: { sessionUrl: false } });
+  const r = runSetup(s.base({ safety: { attribution: "hide" } }));
+  green(r);
+  assert.deepEqual(readJson(s.settings), { attribution: { sessionUrl: false } });
+  assert.ok(
+    r.notes.includes(
+      "safety: kept your attribution setting in .claude/settings.json; conduct wrote none; Claude Code adds its default text for commit and pr",
+    ),
+    JSON.stringify(r.notes),
+  );
+  s.done();
+});
+
+test("safety: includeCoAuthoredBy alone does not block attribution", () => {
+  const s = safetyScratch();
+  seedSettings(s, { includeCoAuthoredBy: false });
+  green(runSetup(s.base({ safety: { attribution: "hide" } })));
+  assert.deepEqual(readJson(s.settings), { includeCoAuthoredBy: false, attribution: { commit: "", pr: "", sessionUrl: false } });
+  s.done();
+});
+
+test("safety: an update without the field reuses the recorded selection", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: { envDeny: true } })));
+  const u = runVerb("update", s.base());
+  green(u);
+  assert.deepEqual(readJson(s.settings).permissions.deny, ["Read(**/.env)", "Read(**/.env.*)"]);
+  assert.deepEqual((recordOf(s.statePath, s.dest) as { safety?: unknown }).safety, { envDeny: true });
+  assert.ok(u.notes.includes("safety: envDeny: 2 of 2 rule(s) in place"), JSON.stringify(u.notes));
+  s.done();
+});
+
+test("safety: an update that drops attribution removes its three keys and notes each", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: { attribution: "hide", envDeny: true } })));
+  const u = runVerb("update", s.base({ safety: { envDeny: true } }));
+  green(u);
+  const cfg = readJson(s.settings);
+  assert.equal(cfg.attribution, undefined);
+  assert.deepEqual(cfg.permissions.deny, ["Read(**/.env)", "Read(**/.env.*)"]);
+  for (const k of ["commit", "pr", "sessionUrl"]) {
+    assert.ok(u.notes.includes(`safety: removed attribution.${k} from ${s.settings}`), JSON.stringify(u.notes));
+  }
+  assert.ok(!u.notes.some((n) => n.startsWith("enterprise:")), JSON.stringify(u.notes));
+  assert.ok(!(settingsEntry(s)?.region.keyPaths ?? []).some((k) => k.startsWith("attribution")), "no attribution key owned");
+  s.done();
+});
+
+test("safety: an update that drops attribution keeps a value the user changed since, with the note", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: { attribution: "hide", envDeny: true } })));
+  const cfg0 = readJson(s.settings);
+  cfg0.attribution.commit = "mine";
+  writeFileSync(s.settings, JSON.stringify(cfg0, null, 2) + "\n", "utf8");
+  const u = runVerb("update", s.base({ safety: { envDeny: true } }));
+  green(u);
+  assert.deepEqual(readJson(s.settings).attribution, { commit: "mine" });
+  assert.ok(
+    u.notes.includes(`safety: you changed attribution.commit in ${s.settings}, so it stays; it is yours now`),
+    JSON.stringify(u.notes),
+  );
+  assert.ok(!u.notes.some((n) => n.startsWith("enterprise:")), JSON.stringify(u.notes));
+  s.done();
+});
+
+test("safety: enterprise plus a dropped attribution words each removal by its source", () => {
+  const s = safetyScratch(ENTERPRISE_TOKENS);
+  green(runSetup(s.base({ profile: "enterprise", safety: { attribution: "hide" } })));
+  // The Claude fallback wires no MCP server, so give the prior record an
+  // owned server entry the org does not clear (context7 is third-party).
+  const mcp = join(s.dest, ".mcp.json");
+  const server = { command: "npx", args: ["-y", "context7"] };
+  writeFileSync(mcp, JSON.stringify({ mcpServers: { context7: server } }, null, 2) + "\n", "utf8");
+  const loaded = readState(s.statePath);
+  const rec = loaded.state.installs.find((i) => i.root === s.dest)!;
+  const owned = { mcpServers: { context7: server } };
+  rec.artifacts.push({
+    path: mcp,
+    format: "json",
+    sha256: hashCanonicalT(readFileSync(mcp, "utf8")),
+    created: true,
+    writtenAndVerified: true,
+    origin: "written",
+    region: { format: "json", keyPaths: ["mcpServers.context7"], recordedJson: owned, hash: hashCanonicalT(JSON.stringify(owned)) },
+  });
+  writeState(loaded.state, s.statePath);
+  const u = runVerb("update", s.base({ profile: "enterprise", safety: {} }));
+  assert.deepEqual(u.errors, []);
+  assert.ok(u.notes.includes(`enterprise: context7 is not cleared; removed from ${mcp}`), JSON.stringify(u.notes));
+  for (const k of ["commit", "pr", "sessionUrl"]) {
+    assert.ok(u.notes.includes(`safety: removed attribution.${k} from ${s.settings}`), JSON.stringify(u.notes));
+    assert.ok(!u.notes.some((n) => n.startsWith("enterprise:") && n.includes(`attribution.${k}`)), JSON.stringify(u.notes));
+  }
+  assert.ok(!u.notes.some((n) => n.startsWith("safety:") && n.includes("context7")), JSON.stringify(u.notes));
+  s.done();
+});
+
+test("safety: attribution only, then {}: the settings file conduct created goes", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: { attribution: "hide" } })));
+  assert.ok(existsSync(s.settings));
+  const u = runVerb("update", s.base({ safety: {} }));
+  green(u);
+  assert.ok(!existsSync(s.settings), "settings file gone: " + (existsSync(s.settings) ? readFileSync(s.settings, "utf8") : ""));
+  assert.equal(settingsEntry(s), undefined, "no record entry for it");
+  assert.deepEqual((recordOf(s.statePath, s.dest) as { safety?: unknown }).safety, {});
+  s.done();
+});
+
+test("safety: uninstall removes every key it wrote and the file it created", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: SAFETY_ALL })));
+  assert.ok(existsSync(s.settings), "the install wrote the settings file");
+  const un = runVerb("uninstall", s.base());
+  assert.deepEqual(un.op?.conflicts ?? [], []);
+  assert.ok(!existsSync(s.settings), "settings file gone");
+  assert.ok(!existsSync(join(s.dest, ".claude")), ".claude folder gone");
+  s.done();
+});
+
+test("safety: turning git off keeps rule-file edits and removes only the git rules, with the lifecycle's note only", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: { ruleFileAsk: true, gitAsk: true } })));
+  const u = runVerb("update", s.base({ safety: { ruleFileAsk: true } }));
+  green(u);
+  assert.deepEqual(readJson(s.settings).permissions.ask, FALLBACK_RULE_ASKS);
+  const rel = u.notes.filter((n) => /removed conduct's 16 rule\(s\) from permissions\.ask \(no longer selected\)/.test(n));
+  assert.equal(rel.length, 1, JSON.stringify(u.notes));
+  assert.ok(!u.notes.some((n) => n.startsWith("safety:") && /git/i.test(n)), JSON.stringify(u.notes));
+  s.done();
+});
+
+test("safety: turning ruleFileAsk and gitAsk off releases permissions.ask and keeps the user's own ask rules", () => {
+  const s = safetyScratch();
+  seedSettings(s, { permissions: { ask: ["Bash(rm *)"] } });
+  green(runSetup(s.base({ safety: { ruleFileAsk: true, gitAsk: true, envDeny: true } })));
+  const u = runVerb("update", s.base({ safety: { envDeny: true } }));
+  green(u);
+  const cfg = readJson(s.settings);
+  assert.deepEqual(cfg.permissions.ask, ["Bash(rm *)"]);
+  assert.deepEqual(cfg.permissions.deny, ["Read(**/.env)", "Read(**/.env.*)"]);
+  assert.equal(u.notes.filter((n) => /removed conduct's \d+ rule\(s\) from permissions\.ask \(no longer selected\)/.test(n)).length, 1, JSON.stringify(u.notes));
+  assert.ok(!u.notes.some((n) => n.startsWith("safety:") && /permissions\.ask|ruleFileAsk|gitAsk/.test(n)), JSON.stringify(u.notes));
+  s.done();
+});
+
+test("safety: turning envDeny off releases permissions.deny and keeps the user's own deny rules", () => {
+  const s = safetyScratch();
+  seedSettings(s, { permissions: { deny: ["Read(./secrets/**)"] } });
+  green(runSetup(s.base({ safety: { envDeny: true, ruleFileAsk: true } })));
+  green(runVerb("update", s.base({ safety: { ruleFileAsk: true } })));
+  const cfg = readJson(s.settings);
+  assert.deepEqual(cfg.permissions.deny, ["Read(./secrets/**)"]);
+  assert.deepEqual(cfg.permissions.ask, FALLBACK_RULE_ASKS);
+  s.done();
+});
+
+test("safety: every array item off on a file conduct created: the file goes", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: { ruleFileAsk: true, envDeny: true } })));
+  assert.ok(existsSync(s.settings), "the install wrote the settings file");
+  green(runVerb("update", s.base({ safety: {} })));
+  assert.ok(!existsSync(s.settings), "settings file gone: " + (existsSync(s.settings) ? readFileSync(s.settings, "utf8") : ""));
+  assert.equal(settingsEntry(s), undefined, "no record entry for it");
+  s.done();
+});
+
+test("safety: a non-list permissions.ask is left alone; the lifecycle notes it and the report marks the items not applied", () => {
+  const s = safetyScratch();
+  seedSettings(s, { permissions: { ask: "x" } });
+  const r = runSetup(s.base({ safety: SAFETY_ALL }));
+  green(r);
+  const cfg = readJson(s.settings);
+  assert.equal(cfg.permissions.ask, "x");
+  assert.deepEqual(cfg.permissions.deny, ["Read(**/.env)", "Read(**/.env.*)"]);
+  assert.deepEqual(cfg.attribution, { commit: "", pr: "", sessionUrl: false });
+  assert.equal(r.op?.elements?.find((o) => o.path === "permissions.ask")?.collision, true);
+  assert.equal(r.notes.filter((n) => /permissions\.ask is not a list; conduct added none of its \d+ rule\(s\) there/.test(n)).length, 1, JSON.stringify(r.notes));
+  assert.ok(r.notes.includes("safety: ruleFileAsk: not applied"), JSON.stringify(r.notes));
+  assert.ok(r.notes.includes("safety: gitAsk: not applied"), JSON.stringify(r.notes));
+  assert.equal(r.notes.filter((n) => n.startsWith("safety:") && /ruleFileAsk|gitAsk/.test(n)).length, 2, JSON.stringify(r.notes));
+  s.done();
+});
+
+test("safety: a non-object permissions is left alone, and both array items are marked not applied", () => {
+  const s = safetyScratch();
+  seedSettings(s, { permissions: "x" });
+  const r = runSetup(s.base({ safety: { ruleFileAsk: true, gitAsk: true, envDeny: true } }));
+  green(r);
+  assert.equal(readJson(s.settings).permissions, "x");
+  for (const p of ["permissions.ask", "permissions.deny"]) {
+    assert.equal(r.op?.elements?.find((o) => o.path === p)?.collision, true, p);
+  }
+  for (const item of ["ruleFileAsk", "gitAsk", "envDeny"]) {
+    assert.ok(r.notes.includes(`safety: ${item}: not applied`), JSON.stringify(r.notes));
+  }
+  s.done();
+});
+
+test("safety: codex with a selection writes nothing and notes Claude Code only", () => {
+  const s = safetyScratch();
+  const r = runSetup(s.base({ harness: "codex", safety: SAFETY_ALL }));
+  green(r);
+  assert.ok(!existsSync(join(s.dest, ".claude")), "no .claude folder");
+  assert.ok(r.notes.includes("safety: Claude Code only; nothing written for codex"), JSON.stringify(r.notes));
+  s.done();
+});
+
+test("safety: enterprise plus every item keeps WebFetch and WebSearch in permissions.ask", () => {
+  const s = safetyScratch(ENTERPRISE_TOKENS);
+  const r = runSetup(s.base({ profile: "enterprise", hook: true, safety: SAFETY_ALL }));
+  green(r);
+  const cfg = readJson(s.settings);
+  for (const t of ["WebFetch", "WebSearch", "Bash(git push *)", "Edit(/memory/enterprise_*.md)"]) {
+    assert.ok(cfg.permissions.ask.includes(t), t + " in " + JSON.stringify(cfg.permissions.ask));
+  }
+  assert.deepEqual(cfg.permissions.ask.slice(0, 2), ["WebFetch", "WebSearch"]);
+  assert.ok(cfg.hooks?.SessionStart, "hook wired");
+  assert.deepEqual(cfg.attribution, { commit: "", pr: "", sessionUrl: false });
+  s.done();
+});
+
+// --- item 3 guards: a user's own arrays, as the safety installs reach them ---
+
+function deleteAsk(s: SafetyScratch, rule: string): void {
+  const cfg = readJson(s.settings);
+  cfg.permissions.ask = cfg.permissions.ask.filter((r: string) => r !== rule);
+  writeFileSync(s.settings, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+}
+
+test("safety guard: a user's own permissions.ask keeps its rules and order; conduct's are appended", () => {
+  const s = safetyScratch();
+  seedSettings(s, { permissions: { ask: ["Bash(rm *)"] } });
+  green(runSetup(s.base({ safety: { gitAsk: true } })));
+  assert.deepEqual(readJson(s.settings).permissions.ask, ["Bash(rm *)", ...GIT_RULES_T]);
+  assert.deepEqual(settingsEntry(s)?.region.elements?.find((e) => e.path === "permissions.ask")?.values, [...GIT_RULES_T]);
+  s.done();
+});
+
+test("safety guard: a rule the user already had is found, not owned, and stays at uninstall", () => {
+  const s = safetyScratch();
+  seedSettings(s, { permissions: { deny: ["Read(**/.env)"] } });
+  const r = runSetup(s.base({ safety: { envDeny: true } }));
+  green(r);
+  const o = r.op?.elements?.find((x) => x.path === "permissions.deny");
+  assert.deepEqual(o?.found, ["Read(**/.env)"]);
+  assert.deepEqual(o?.added, ["Read(**/.env.*)"]);
+  assert.ok(r.notes.includes("safety: envDeny: 2 of 2 rule(s) in place; added now: Read(**/.env.*); 1 already yours"), JSON.stringify(r.notes));
+  const un = runVerb("uninstall", s.base());
+  assert.equal(exitCodeFor(un), 0, JSON.stringify(un.notes));
+  assert.deepEqual(readJson(s.settings), { permissions: { deny: ["Read(**/.env)"] } });
+  s.done();
+});
+
+test("safety guard: a rule the user adds after install does not block uninstall", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: { gitAsk: true } })));
+  const cfg = readJson(s.settings);
+  cfg.permissions.ask.push("Bash(my-own *)");
+  writeFileSync(s.settings, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+  const un = runVerb("uninstall", s.base());
+  assert.equal(exitCodeFor(un), 0, JSON.stringify(un.notes));
+  assert.deepEqual(un.op?.conflicts, []);
+  assert.deepEqual(readJson(s.settings).permissions.ask, ["Bash(my-own *)"]);
+  s.done();
+});
+
+test("safety guard: a rule the user deleted stays deleted through two updates, with one note", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: { gitAsk: true } })));
+  deleteAsk(s, "Bash(git clean *)");
+  const u1 = runVerb("update", s.base());
+  green(u1, "u1");
+  assert.ok(!readJson(s.settings).permissions.ask.includes("Bash(git clean *)"), "absent after u1");
+  assert.deepEqual(u1.op?.elements?.find((x) => x.path === "permissions.ask")?.userRemoved, ["Bash(git clean *)"]);
+  assert.equal(u1.notes.filter((n) => /will not add them back/.test(n)).length, 1, JSON.stringify(u1.notes));
+  assert.ok(!u1.notes.some((n) => n.startsWith("safety:") && n.includes("Bash(git clean *)")), JSON.stringify(u1.notes));
+  assert.ok(u1.notes.includes("safety: gitAsk: 15 of 16 rule(s) in place"), JSON.stringify(u1.notes));
+  const u2 = runVerb("update", s.base());
+  green(u2, "u2");
+  assert.ok(!readJson(s.settings).permissions.ask.includes("Bash(git clean *)"), "absent after u2");
+  assert.deepEqual(u2.op?.elements?.find((x) => x.path === "permissions.ask")?.userRemoved, []);
+  assert.ok(!u2.notes.some((n) => /will not add them back/.test(n)), JSON.stringify(u2.notes));
+  s.done();
+});
+
+test("safety guard: turning an item off and on again adds back a rule the user had deleted", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: { gitAsk: true } })));
+  deleteAsk(s, "Bash(git clean *)");
+  green(runVerb("update", s.base({ safety: {} })), "off");
+  green(runVerb("update", s.base({ safety: { gitAsk: true } })), "on");
+  assert.deepEqual(readJson(s.settings).permissions.ask, [...GIT_RULES_T]);
+  s.done();
+});
+
+test("safety guard: a deleted git rule comes back after git is turned off and on while rule-file edits stay on", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: { ruleFileAsk: true, gitAsk: true } })));
+  deleteAsk(s, "Bash(git clean *)");
+  green(runVerb("update", s.base({ safety: { ruleFileAsk: true } })), "git off");
+  green(runVerb("update", s.base({ safety: { ruleFileAsk: true, gitAsk: true } })), "git on");
+  const ask: string[] = readJson(s.settings).permissions.ask;
+  for (const r of GIT_RULES_T) assert.ok(ask.includes(r), r + " in " + JSON.stringify(ask));
+  s.done();
 });

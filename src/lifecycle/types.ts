@@ -139,6 +139,15 @@ export interface PendingWrite {
 // in place: the honest path is uninstall, then reinstall under the new one.
 export type InstallProfile = "personal" | "enterprise";
 
+// The opt-in safety settings a Claude Code install chose (src/setup/safety.ts).
+// Absent or false means not chosen; each item is its own yes or no.
+export interface SafetySelection {
+  attribution?: "hide";
+  ruleFileAsk?: boolean;
+  gitAsk?: boolean;
+  envDeny?: boolean;
+}
+
 export interface InstallRecord {
   id: string;
   scope: Scope;
@@ -155,6 +164,10 @@ export interface InstallRecord {
   // that names no set reuses this one. Absent on records that predate consent
   // tracking: the set is unknown, never read as "declined".
   acceptedTools?: string[];
+  // The safety settings the user chose, as the orchestrator resolved them. An
+  // update that names none reuses these; {} records "nothing chosen". Absent
+  // on records from before the offer.
+  safety?: SafetySelection;
   // Lifecycle file writes in flight (write-ahead). Empty or absent once every
   // write has been recorded.
   pendingWrites?: PendingWrite[];

@@ -27,7 +27,7 @@ import {
   rmdirSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, dirname, basename } from "node:path";
+import { join, relative, dirname, basename, isAbsolute } from "node:path";
 import { emitReal } from "../emit/emit-real.ts";
 import { emitHook, sessionStartCommand, AGENTS_BANNER, CODEX_TRUST_NOTE } from "../emit/hooks.ts";
 import { GEMINI_IMPORT_STUB, GEMINI_MD_PATH, importsAgentsMd } from "../emit/emitters/gemini.ts";
@@ -54,7 +54,7 @@ import {
   type OpResult,
   type LifecycleTestHooks,
 } from "../lifecycle/lifecycle.ts";
-import { readState, findInstall, corruptStateMessage, stateDir, sameRoot } from "../lifecycle/install-state.ts";
+import { readState, findInstall, corruptStateMessage, stateDir, sameRoot, samePath } from "../lifecycle/install-state.ts";
 import { resolvePendingInState, keptNote, UNINSTALL_INTERRUPTED } from "../lifecycle/pending.ts";
 import { valueAtPath } from "../lifecycle/merge/deep-merge.ts";
 import { parse as parseToml } from "smol-toml";
@@ -66,6 +66,12 @@ import { MANIFEST, type DepTier } from "../manifest/manifest.ts";
 import type { Scope, InstallProfile, Artifact, InstallRecord, InstallState } from "../lifecycle/types.ts";
 import { hashCanonical } from "../lifecycle/hash.ts";
 import { stageSettings } from "./stage-settings.ts";
+import {
+  safetyFragment,
+  installedRulePaths,
+  safetyNoteLines,
+  type SafetySelection,
+} from "./safety.ts";
 
 export type SetupVerb = "install" | "update" | "uninstall" | "resume" | "rollback" | "rules" | "doctor";
 
@@ -77,6 +83,10 @@ export interface SetupInput {
   tiers: DepTier[];
   acceptedTools?: string[]; // names the user consented to (mcp tools get wired)
   hook?: boolean;
+  // Opt-in safety settings, Claude Code only (src/setup/safety.ts). Omitted:
+  // the record's choice is reused. {} turns every item off; an item turned
+  // off has what it wrote removed.
+  safety?: SafetySelection;
   committedAt: string; // supplied by the agent; never invented here
   packageRoot?: string; // where .rulesync/payload/scaffold live; default cwd
   statePath?: string; // override the install-state path (tests isolate it)
@@ -292,6 +302,49 @@ function onboarding(profile: "personal" | "enterprise" = "personal"): Onboarding
 // install (and update: the lifecycle replaces our recorded regions in place).
 // `unconfirmedEarlier` is internal: the unconfirmed paths a caller in this
 // module (resume) already resolved in this run, before calling here.
+// A key the removal step takes out, tagged with the step that listed it so
+// its outcome is worded by that step (the lifecycle ignores the tag).
+interface RemovalRequest {
+  path: string;
+  keyPaths: string[];
+  source: "enterprise" | "safety";
+}
+
+function chooses(sel: SafetySelection): boolean {
+  return sel.attribution === "hide" || !!sel.ruleFileAsk || !!sel.gitAsk || !!sel.envDeny;
+}
+
+function isAttributionKey(k: string): boolean {
+  return k === "attribution" || k.startsWith("attribution.");
+}
+
+// The note for an attribution value the user's settings already hold: conduct
+// writes none. For an object, Claude Code fills an unset commit or pr line
+// with its default text, so the note names them.
+function keptAttributionNote(value: unknown): string {
+  let note = "safety: kept your attribution setting in .claude/settings.json; conduct wrote none";
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    const unset = ["commit", "pr"].filter((k) => !(k in value));
+    if (unset.length > 0) note += `; Claude Code adds its default text for ${unset.join(" and ")}`;
+  }
+  return note;
+}
+
+// The destination settings file's attribution value, when the file parses and
+// holds the key.
+function userAttribution(path: string): { value: unknown } | undefined {
+  if (!existsSync(path)) return undefined;
+  try {
+    const obj: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (typeof obj === "object" && obj !== null && !Array.isArray(obj) && "attribution" in obj) {
+      return { value: (obj as Record<string, unknown>)["attribution"] };
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): SetupReport {
   // Refuse a corrupt install state BEFORE staging: acting on the empty
   // fallback state would misread an update as a first install (and the gate,
@@ -330,6 +383,12 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
   const pkg = input.packageRoot ?? process.cwd();
   const dest = input.root;
   const notes: string[] = [];
+
+  // The safety selection: what the input names, else what the record holds,
+  // else nothing. Claude Code only.
+  const safetySel: SafetySelection = input.safety ?? priorRec?.safety ?? {};
+  const destSettings = join(dest, ".claude", "settings.json");
+  const priorSettings = priorRec?.artifacts.find((a) => a.format === "json" && samePath(a.path, destSettings));
 
   // The accepted set: what the input names, else what the record holds, else
   // nothing (an explicit [] means nothing is accepted). `recordAccepted` is
@@ -444,7 +503,7 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
     // an owned key if its value is unchanged, and never a found one (outcome
     // "found"). Paths are copied from the record, never rebuilt (record paths
     // use backslashes on Windows).
-    let removeOwned: Payload["removeOwned"];
+    let removeOwned: RemovalRequest[] | undefined;
     if (profile === "enterprise" && priorRec) {
       const blockedNow = new Set([...eff.blocked, ...doctorBlockedServers(dest)]);
       for (const a of priorRec.artifacts) {
@@ -453,8 +512,16 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
           const name = mcpServerName(k);
           return name !== undefined && blockedNow.has(name);
         });
-        if (keys.length > 0) (removeOwned ??= []).push({ path: a.path, keyPaths: keys });
+        if (keys.length > 0) (removeOwned ??= []).push({ path: a.path, keyPaths: keys, source: "enterprise" });
       }
+    }
+    // 2b. safety removal: attribution turned off takes out the keys the prior
+    // record owns, whether or not this run stages a settings file. The array
+    // rules need nothing here: the lifecycle releases an element path the
+    // payload stops carrying. Paths are copied from the record.
+    if (input.harness === "claude" && priorSettings && safetySel.attribution !== "hide") {
+      const keys = (priorSettings.region.keyPaths ?? []).filter(isAttributionKey);
+      if (keys.length > 0) (removeOwned ??= []).push({ path: priorSettings.path, keyPaths: keys, source: "safety" });
     }
     // Servers an earlier install wired that stay in the destination config:
     // not in the accepted set, not listed for removal, still on disk. They are
@@ -638,6 +705,44 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
       notes.push("enterprise: disclosure sheet generated (memory/enterprise_disclosure-sheet.md).");
     }
 
+    // 4d. the safety offers (opt-in, Claude Code only): staged into the same
+    // settings file as the enterprise fragment and the hook, so they flow
+    // through substitution, ownership (array rules element by element) and
+    // the merge. The rule-file asks cover the markdown this install lays down
+    // and the earlier install's files still on disk.
+    let safetyInstalled: string[] = [];
+    if (chooses(safetySel) && input.harness === "claude") {
+      const md = (p: string): boolean => p.toLowerCase().endsWith(".md");
+      const rel = (base: string, p: string): string => relative(base, p).replace(/\\/g, "/");
+      const current = [
+        ...emit.files.filter(md).map((f) => rel(staging, f)),
+        ...listText(stagedMemory).filter(md).map((f) => "memory/" + rel(stagedMemory, f)),
+        ...listText(stagedScaffold).filter(md).map((f) => "memory/" + rel(stagedScaffold, f)),
+      ];
+      const prior = (priorRec?.artifacts ?? [])
+        .filter((a) => a.format === "markdown")
+        .map((a) => rel(dest, a.path))
+        .filter((p) => !p.startsWith("../") && !isAbsolute(p));
+      safetyInstalled = installedRulePaths(current, prior, (p) => existsSync(join(dest, p)));
+      const fragment = safetyFragment(safetySel, safetyInstalled);
+      // Attribution as a unit: a settings file that already holds an
+      // attribution key (and none of it conduct's) keeps it whole.
+      if (fragment.attribution && !(priorSettings?.region.keyPaths ?? []).some(isAttributionKey)) {
+        const mine = userAttribution(destSettings);
+        if (mine) {
+          delete fragment.attribution;
+          notes.push(keptAttributionNote(mine.value));
+        }
+      }
+      if (Object.keys(fragment).length > 0) {
+        const stagedSettings = join(staging, ".claude", "settings.json");
+        stageSettings(stagedSettings, fragment as Record<string, unknown>);
+        if (!emit.files.includes(stagedSettings)) emit.files.push(stagedSettings);
+      }
+    } else if (chooses(safetySel)) {
+      notes.push(`safety: Claude Code only; nothing written for ${input.harness}`);
+    }
+
     // 5. tokenize-last across emitted + corpus + scaffold; seeded tokens stay
     const missing = new Set<string>();
     const toFill = [...emit.files, ...listText(stagedMemory), ...listText(stagedScaffold)];
@@ -665,6 +770,7 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
       profile,
       acceptedTools: recordAccepted,
       removeOwned,
+      ...(input.safety ? { safety: input.safety } : {}),
       ...(input.keep ? { keep: input.keep } : {}),
       ...(input.adopt === true ? { adopt: true } : {}),
       ...(unconfirmedNow.length > 0 ? { unconfirmedNow } : {}),
@@ -672,8 +778,17 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
     const op = lifecycleInstall(payload, input.committedAt, input.statePath, input.lifecycleTestHooks);
     notes.push(...op.notes);
 
-    // What the enterprise removal did, one note per key ("absent" needs none).
+    // What the removal step did, one note per key, worded by the step that
+    // listed it ("absent" needs none: the key is already gone).
+    const removalSource = new Map<string, RemovalRequest["source"]>();
+    for (const ro of removeOwned ?? []) for (const k of ro.keyPaths) removalSource.set(ro.path + "\u0000" + k, ro.source);
     for (const x of op.removed ?? []) {
+      if (removalSource.get(x.path + "\u0000" + x.key) === "safety") {
+        if (x.outcome === "removed") notes.push(`safety: removed ${x.key} from ${x.path}`);
+        else if (x.outcome === "left") notes.push(`safety: you changed ${x.key} in ${x.path}, so it stays; it is yours now`);
+        else if (x.outcome === "unparseable") notes.push(`conflict: ${x.path} could not be parsed; ${x.key} was not removed`);
+        continue;
+      }
       const name = mcpServerName(x.key) ?? x.key;
       if (x.outcome === "removed") notes.push(`enterprise: ${name} is not cleared; removed from ${x.path}`);
       else if (x.outcome === "left") {
@@ -707,6 +822,20 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
           );
         }
       }
+    }
+
+    // The safety report: what landed per chosen item, from what the merge did.
+    // The lifecycle notes a release, a drop, a user's removal and a collision.
+    if (chooses(safetySel) && input.harness === "claude") {
+      const entry = op.record?.artifacts.find((a) => samePath(a.path, destSettings));
+      notes.push(
+        ...safetyNoteLines(
+          safetySel,
+          safetyInstalled,
+          (op.elements ?? []).filter((o) => samePath(o.file, destSettings)),
+          entry?.region.elements ?? [],
+        ),
+      );
     }
 
     // Hook outcome, decided by what the merge ACTUALLY did (see 3b above).

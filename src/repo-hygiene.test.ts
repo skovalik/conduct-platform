@@ -173,3 +173,22 @@ test("no shipped file says the memory index is auto-loaded or that the payload s
   }
   assert.deepEqual(hits, []);
 });
+
+test("the bootstrap procedure lists every safety rule string for both emit paths", async () => {
+  const { safetyFragment } = await import("./setup/safety.ts");
+  const all = { attribution: "hide" as const, ruleFileAsk: true, gitAsk: true, envDeny: true };
+  // The fallback path writes AGENTS.md and the memory corpus; the generator
+  // path adds CLAUDE.md and the .claude/agents and .claude/commands folders.
+  // The enterprise profile adds its own memory prefix.
+  const fallback = ["AGENTS.md", "memory/feedback_x.md", "memory/user_x.md"];
+  const generator = [...fallback, "CLAUDE.md", ".claude/agents/x.md", ".claude/commands/x.md", "memory/enterprise_x.md"];
+  const doc = readFileSync(join(REPO, "docs", "bootstrap-procedure.md"), "utf8");
+  const missing = new Set<string>();
+  for (const p of [fallback, generator]) {
+    const f = safetyFragment(all, p);
+    for (const r of [...(f.permissions?.ask ?? []), ...(f.permissions?.deny ?? [])]) {
+      if (!doc.includes("`" + r + "`")) missing.add(r);
+    }
+  }
+  assert.deepEqual([...missing], []);
+});
