@@ -2740,3 +2740,92 @@ test("safety guard: a deleted git rule comes back after git is turned off and on
   for (const r of GIT_RULES_T) assert.ok(ask.includes(r), r + " in " + JSON.stringify(ask));
   s.done();
 });
+
+// --- item 3 final review I1: an attribution the user changes after conduct wrote it ---
+
+function setAttribution(s: SafetyScratch, value: unknown): void {
+  const cfg = readJson(s.settings);
+  cfg.attribution = value;
+  writeFileSync(s.settings, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+}
+function ownedAttribution(s: SafetyScratch): string[] {
+  return (settingsEntry(s)?.region.keyPaths ?? []).filter((k) => k.startsWith("attribution")).sort();
+}
+
+test("safety: an attribution the user replaced after install is left as theirs, and missing lines are not put back", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: { attribution: "hide" } })));
+  setAttribution(s, { commit: "Co-authored-by: me" });
+  const u = runVerb("update", s.base());
+  green(u);
+  assert.deepEqual(readJson(s.settings).attribution, { commit: "Co-authored-by: me" });
+  assert.deepEqual(ownedAttribution(s), []);
+  assert.ok(
+    u.notes.includes(
+      "safety: kept your attribution setting in .claude/settings.json; conduct wrote none; Claude Code adds its default text for pr",
+    ),
+    JSON.stringify(u.notes),
+  );
+  assert.ok(!u.notes.some((n) => /collided/.test(n)), JSON.stringify(u.notes));
+  s.done();
+});
+
+test("safety: one attribution line the user changed becomes theirs; conduct keeps the rest, quietly, and uninstall removes only its own", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: SAFETY_ALL })));
+  setAttribution(s, { commit: "mine", pr: "", sessionUrl: false });
+  const u1 = runVerb("update", s.base());
+  green(u1, "u1");
+  assert.deepEqual(readJson(s.settings).attribution, { commit: "mine", pr: "", sessionUrl: false });
+  assert.deepEqual(ownedAttribution(s), ["attribution.pr", "attribution.sessionUrl"]);
+  assert.ok(u1.notes.includes("safety: kept your attribution setting in .claude/settings.json; conduct wrote none"), JSON.stringify(u1.notes));
+  const u2 = runVerb("update", s.base());
+  green(u2, "u2");
+  assert.ok(!u2.notes.some((n) => /collided|attribution/.test(n)), JSON.stringify(u2.notes));
+  const un = runVerb("uninstall", s.base());
+  assert.equal(exitCodeFor(un), 0, JSON.stringify(un.notes));
+  assert.deepEqual(readJson(s.settings), { attribution: { commit: "mine" } });
+  s.done();
+});
+
+test("safety: an attribution false the user set after install stays, and conduct owns none of it", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: { attribution: "hide", envDeny: true } })));
+  setAttribution(s, false);
+  const u = runVerb("update", s.base());
+  green(u);
+  assert.equal(readJson(s.settings).attribution, false);
+  assert.deepEqual(ownedAttribution(s), []);
+  assert.ok(u.notes.includes("safety: kept your attribution setting in .claude/settings.json; conduct wrote none"), JSON.stringify(u.notes));
+  const un = runVerb("uninstall", s.base());
+  assert.equal(exitCodeFor(un), 0, JSON.stringify(un.notes));
+  assert.deepEqual(readJson(s.settings), { attribution: false });
+  s.done();
+});
+
+test("safety: a whole attribution object the user deleted is written again on update (a missing owned key is repaired)", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: { attribution: "hide", envDeny: true } })));
+  const cfg = readJson(s.settings);
+  delete cfg.attribution;
+  writeFileSync(s.settings, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+  green(runVerb("update", s.base()));
+  assert.deepEqual(readJson(s.settings).attribution, { commit: "", pr: "", sessionUrl: false });
+  assert.deepEqual(ownedAttribution(s), ["attribution.commit", "attribution.pr", "attribution.sessionUrl"]);
+  s.done();
+});
+
+test("safety guard: uninstall right after an attribution edit leaves the settings file with a conflict; update first, then uninstall clears it", () => {
+  const s = safetyScratch();
+  green(runSetup(s.base({ safety: SAFETY_ALL })));
+  setAttribution(s, { commit: "Assisted-by: an AI", pr: "", sessionUrl: false });
+  const before = readFileSync(s.settings, "utf8");
+  const un1 = runVerb("uninstall", s.base());
+  assert.equal(exitCodeFor(un1), 3, JSON.stringify(un1.notes));
+  assert.equal(readFileSync(s.settings, "utf8"), before, "the settings file stays as it is");
+  green(runVerb("update", s.base()), "update");
+  const un2 = runVerb("uninstall", s.base());
+  assert.equal(exitCodeFor(un2), 0, JSON.stringify(un2.notes));
+  assert.deepEqual(readJson(s.settings), { attribution: { commit: "Assisted-by: an AI" } });
+  s.done();
+});

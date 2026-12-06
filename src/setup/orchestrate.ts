@@ -307,7 +307,9 @@ function onboarding(profile: "personal" | "enterprise" = "personal"): Onboarding
 interface RemovalRequest {
   path: string;
   keyPaths: string[];
-  source: "enterprise" | "safety";
+  // "handover": attribution lines the user changed or removed after conduct
+  // wrote them; they become the user's, with no note per key.
+  source: "enterprise" | "safety" | "handover";
 }
 
 function chooses(sel: SafetySelection): boolean {
@@ -523,6 +525,31 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
       const keys = (priorSettings.region.keyPaths ?? []).filter(isAttributionKey);
       if (keys.length > 0) (removeOwned ??= []).push({ path: priorSettings.path, keyPaths: keys, source: "safety" });
     }
+    // 2c. attribution still chosen, and the settings file still holds an
+    // attribution value: the lines conduct wrote that the user has changed or
+    // removed since become the user's (listed for removal, which leaves a
+    // changed value in place and disowns it), and conduct keeps writing only
+    // the lines still as it wrote them, so nothing the user took out comes
+    // back. A whole attribution key deleted is repaired, as any missing key
+    // conduct owns.
+    let attributionKept: string[] | undefined;
+    if (input.harness === "claude" && priorSettings && safetySel.attribution === "hide") {
+      const owned = (priorSettings.region.keyPaths ?? []).filter(isAttributionKey);
+      const mine = owned.length > 0 ? userAttribution(destSettings) : undefined;
+      if (mine) {
+        const disk = { attribution: mine.value };
+        const recorded = priorSettings.region.recordedJson ?? {};
+        const changed = owned.filter((k) => {
+          const v = valueAtPath(disk, k);
+          return v === undefined || JSON.stringify(v) !== JSON.stringify(valueAtPath(recorded, k));
+        });
+        attributionKept = owned.filter((k) => !changed.includes(k));
+        if (changed.length > 0) {
+          (removeOwned ??= []).push({ path: priorSettings.path, keyPaths: changed, source: "handover" });
+          notes.push(keptAttributionNote(mine.value));
+        }
+      }
+    }
     // Servers an earlier install wired that stay in the destination config:
     // not in the accepted set, not listed for removal, still on disk. They are
     // not started and (on Claude) not pinned, but the disclosure sheet names
@@ -726,8 +753,16 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
       safetyInstalled = installedRulePaths(current, prior, (p) => existsSync(join(dest, p)));
       const fragment = safetyFragment(safetySel, safetyInstalled);
       // Attribution as a unit: a settings file that already holds an
-      // attribution key (and none of it conduct's) keeps it whole.
-      if (fragment.attribution && !(priorSettings?.region.keyPaths ?? []).some(isAttributionKey)) {
+      // attribution key (and none of it conduct's) keeps it whole. After a
+      // hand-over (2c), only the lines conduct still owns are written.
+      if (fragment.attribution && attributionKept) {
+        const kept = attributionKept;
+        const leaves = Object.fromEntries(
+          Object.entries(fragment.attribution).filter(([k]) => kept.includes("attribution." + k)),
+        );
+        if (Object.keys(leaves).length > 0) (fragment as Record<string, unknown>)["attribution"] = leaves;
+        else delete fragment.attribution;
+      } else if (fragment.attribution && !(priorSettings?.region.keyPaths ?? []).some(isAttributionKey)) {
         const mine = userAttribution(destSettings);
         if (mine) {
           delete fragment.attribution;
@@ -783,7 +818,14 @@ export function runSetup(input: SetupInput, unconfirmedEarlier: string[] = []): 
     const removalSource = new Map<string, RemovalRequest["source"]>();
     for (const ro of removeOwned ?? []) for (const k of ro.keyPaths) removalSource.set(ro.path + "\u0000" + k, ro.source);
     for (const x of op.removed ?? []) {
-      if (removalSource.get(x.path + "\u0000" + x.key) === "safety") {
+      const source = removalSource.get(x.path + "\u0000" + x.key);
+      if (source === "handover") {
+        // The kept-attribution note (2c) already says it; only a file that
+        // could not be parsed needs its own line.
+        if (x.outcome === "unparseable") notes.push(`conflict: ${x.path} could not be parsed; ${x.key} was not removed`);
+        continue;
+      }
+      if (source === "safety") {
         if (x.outcome === "removed") notes.push(`safety: removed ${x.key} from ${x.path}`);
         else if (x.outcome === "left") notes.push(`safety: you changed ${x.key} in ${x.path}, so it stays; it is yours now`);
         else if (x.outcome === "unparseable") notes.push(`conflict: ${x.path} could not be parsed; ${x.key} was not removed`);
